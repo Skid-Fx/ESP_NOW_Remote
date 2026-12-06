@@ -14,8 +14,9 @@ tap, from right beside the car.
 - **Brightness:** draw a circle around the screen, clockwise for brighter
 - **Start-up effect:** hold a preset for 5 seconds to make it the controller's
   boot preset; it is marked with a star.
-- **Screen lock:** swipe down from the top to pull the blind over the screen,
-  swipe up to raise it
+- **Screen lock:** swipe down from the top to pull the blind over the screen;
+  swipe up, or hold the side button (BOOT), to raise it. While locked,
+  touches and button taps can't change anything
 - **PIN support:** if your SkidFx Controller is protected by a PIN, the remote asks for it
 - **OTA firmware updates:** get new features wirelessly over your home Wi-Fi or
   your phone's hotspot, straight from the menu; no computer needed
@@ -23,7 +24,8 @@ tap, from right beside the car.
   choose which remote to replace
 - **Works anywhere:** keeps working at home, at the track or on your phone's hotspot
 - **Long battery life:** dims, turns the screen off and sleeps when not in use;
-  tap the screen or press a button to wake it
+  once the screen has dimmed, press a button to wake it (touch can't wake it,
+  so nothing gets pressed by accident in a pocket)
 
 ## Getting started
 

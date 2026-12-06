@@ -69,7 +69,7 @@
 #include "instagram_icon.h"
 
 // ============================ USER CONFIG ==================================
-static const char *FW_VERSION = "1.0.5";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
+static const char *FW_VERSION = "1.0.6";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
 // SkidFx firmware updater identity (protocol 1, same as RevLink). The C model
 // with built-in battery gets its own hardware id when its build exists.
 static const char *PRODUCT_NAME = "Remote";
@@ -152,6 +152,23 @@ SensorQMI8658 imu;
 XPowersPMU pmu;
 Preferences prefs;
 static bool touchReady = false, imuReady = false, pmuReady = false;
+
+// The touch chip sleeps whenever touch is ignored (screen off, or dimmed
+// while unlocked) and is woken by a reset when it is needed again.
+static bool touchAsleep = false;
+static uint32_t touchWokeMs = 0;
+static void touchSleep() {
+  if (!touchReady || touchAsleep) return;
+  touch.sleep();
+  touchAsleep = true;
+}
+static void touchWake() {
+  if (!touchReady || !touchAsleep) return;
+  touch.wakeup();                          // reset pulse; the chip restarts awake
+  pinMode(TOUCH_IRQ, INPUT_PULLUP);        // sleep() left it open-drain
+  touchAsleep = false;
+  touchWokeMs = millis();
+}
 
 // -------------------------------- Colours ----------------------------------
 static constexpr uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) {
@@ -359,9 +376,11 @@ static void buildArcText(const char *txt, float centerDeg) {
     }
 }
 
+static size_t pwrLabelFrom = 0;   // brandPx index where "ON/OFF" starts
 static void buildBrandArc() {
   brandPx.clear();
   buildArcText("SkidFx", BRAND_DEG);
+  pwrLabelFrom = brandPx.size();
   buildArcText("ON/OFF", PWR_LABEL_DEG);
 }
 
@@ -568,7 +587,8 @@ static constexpr bool SWEEP_ALL_CHANNELS = true;
 static constexpr uint8_t SWEEP_MAX_CHANNEL = 11;
 
 static constexpr uint32_t RADIO_WARM_MS = 30;   // settle time after the radio starts
-static uint32_t radioUpMs = 0;
+static constexpr uint32_t RADIO_IDLE_OFF_MS = 3000;   // radio off this long after the last send
+static uint32_t radioUpMs = 0, radioUsedMs = 0;
 // Repeat schedule (ms after the press). Lights on/off gets a longer run.
 static const uint16_t TX_NORMAL_MS[] = {0, 60, 150};
 static const uint16_t TX_POWER_MS[] = {0, 70, 160, 300, 480};
@@ -588,7 +608,7 @@ static void radioUp() {
   peer.ifidx = WIFI_IF_STA;
   esp_now_add_peer(&peer);
   radioOn = true;
-  radioUpMs = millis();
+  radioUpMs = radioUsedMs = millis();
 }
 
 static void radioDown() {
@@ -627,8 +647,14 @@ static void sendBurst() {
 static void pollTx() {
   if (!txLeft || millis() - txStartMs < txSchedule[txIdx]) return;
   sendBurst();
+  radioUsedMs = millis();
   ++txIdx;
   --txLeft;
+}
+
+// The radio is the biggest draw while awake: stop it soon after the last send.
+static void radioIdleOff() {
+  if (radioOn && !txLeft && millis() - radioUsedMs > RADIO_IDLE_OFF_MS) radioDown();
 }
 
 // Every copy carries the same sequence number, so WLED acts on it once no
@@ -1370,6 +1396,7 @@ static int httpPost(const String &url, const String &type, const String &body) {
 
 static void waitTapOrBoot(uint32_t ms) {
   const uint32_t t0 = millis();
+  touchWake();
   int16_t xs[5], ys[5];
   while (touchReady && touch.getPoint(xs, ys, 1)) delay(20);   // let go first
   while (millis() - t0 < ms) {
@@ -2067,7 +2094,7 @@ static void goDeepSleep() {
   panel->setBrightness(0);
   panel->displayOff();
   lcdBus->beginWrite(); lcdBus->writeC8D8(0x4F, 0x01); lcdBus->endWrite();   // CO5300 deep standby (left by reset at wake)
-  if (touchReady) touch.sleep();
+  touchSleep();
   if (imuReady) imu.powerDown();
   while (digitalRead(BOOT_BTN) == LOW) delay(10);
   rtc_gpio_pullup_en(GPIO_NUM_0);
@@ -2076,17 +2103,14 @@ static void goDeepSleep() {
   esp_deep_sleep_start();
 }
 
-// Light sleep while the screen is off on battery: wake on BOOT, touch, or
-// a 250 ms timer for PWR polling.
+// Light sleep while the screen is off on battery: wake on BOOT or a 250 ms
+// timer for PWR polling. Touch does not wake it (pockets).
 static void lightNap() {
   esp_sleep_enable_timer_wakeup(250000);
   gpio_wakeup_enable(GPIO_NUM_0, GPIO_INTR_LOW_LEVEL);
-  const bool touchIdleHigh = digitalRead(TOUCH_IRQ) == HIGH;
-  if (touchIdleHigh) gpio_wakeup_enable((gpio_num_t)TOUCH_IRQ, GPIO_INTR_LOW_LEVEL);
   esp_sleep_enable_gpio_wakeup();
   esp_light_sleep_start();
   gpio_wakeup_disable(GPIO_NUM_0);
-  if (touchIdleHigh) gpio_wakeup_disable((gpio_num_t)TOUCH_IRQ);
 }
 
 // --------------------------------- Input -----------------------------------
@@ -2318,16 +2342,21 @@ static void activate(int b) {
   }
 }
 
-// Mark user activity; returns true if this input only woke the screen.
-static bool wakeFromInput() {
-  lastInputMs = millis();
-  if (screenLocked) {                       // locked: light up the locked screen, but the
-    if (pstate != PS_ACTIVE) setPowerState(PS_ACTIVE);   // press goes on (swipe up / long press still work)
-    return false;
+// Mark user activity; returns true if this input only woke the screen (the
+// press does nothing else). Locked: touches are not activity, so a locked
+// remote dims and sleeps on time; a swipe up unlocks it while lit or
+// dimmed. A button tap lights a dimmed or off locked screen (still locked)
+// and does nothing while it is lit; holding the menu button unlocks and
+// opens the menu (pollBootButton).
+static bool wakeFromInput(bool button) {
+  if (screenLocked) {
+    if (!button) return false;
+    if (pstate != PS_ACTIVE) { lastInputMs = millis(); setPowerState(PS_ACTIVE); }
+    return true;
   }
+  lastInputMs = millis();
   if (pstate != PS_ACTIVE) {             // the waking press does nothing else,
-    setPowerState(PS_ACTIVE);
-    radioUp();                            // but start the radio now so it's warm for the next press
+    setPowerState(PS_ACTIVE);             // (the radio starts with the first send)
     return true;
   }
   return false;
@@ -2339,6 +2368,17 @@ static void pollTouch() {
   const bool swipeWatch = fingerDown && (pulling || unlockSwipe || lockCandidate);
   if (!touchReady || now - lastPoll < (swipeWatch ? SWIPE_POLL_MS : TOUCH_POLL_MS)) return;
   lastPoll = now;
+  // Screen dimmed or off: touch is ignored (a pocket can't wake it or press
+  // tiles); only BOOT or PWR wake the screen, so it is always the same action.
+  // Locked and dimmed: a swipe up still unlocks.
+  if (pstate == PS_OFF || (pstate != PS_ACTIVE && !screenLocked)) {
+    fingerDown = touchLocked = false;
+    lockCandidate = pulling = unlockSwipe = false;
+    touchSleep();
+    return;
+  }
+  touchWake();
+  if (millis() - touchWokeMs < 80) return;   // let it finish starting up
 
   int16_t xs[5], ys[5];
   const uint8_t n = touch.getPoint(xs, ys, 1);
@@ -2354,7 +2394,7 @@ static void pollTouch() {
       lastMoveMs = now; swipeVel = 0;
       finishBlindAnim();
       lockCandidate = pulling = unlockSwipe = false;
-      if (wakeFromInput()) { touchLocked = true; return; }
+      if (wakeFromInput(false)) { touchLocked = true; return; }
       if (touchLocked) return;
       if (screenLocked) {                     // only a swipe up from the lower half counts
         unlockSwipe = downY >= CY - 60;
@@ -2463,7 +2503,7 @@ static void pollTouch() {
         : (now - lastSeenMs >= RELEASE_DEBOUNCE_MS);
     if (!lifted) return;
     fingerDown = false;                       // finger lifted
-    lastInputMs = now;
+    if (!screenLocked) lastInputMs = now;     // locked: touches don't keep it awake
     if (touchLocked) { touchLocked = false; return; }
     // A flick that was still moving fast when it left the glass counts in full.
     const int travelDown = lastTouchY - downY;
@@ -2479,6 +2519,7 @@ static void pollTouch() {
       if (unlockSwipe && (-travelDown >= UNLOCK_SWIPE_PX || flickUp)) {
         const int from = blindY;
         unlockScreen();
+        lastInputMs = now;
         setPowerState(PS_ACTIVE);
         animateBlind(from, 0);                // slide up
       } else if (blindY != BLIND_CLOSED) animateBlind(blindY, BLIND_CLOSED);   // drop back down
@@ -2534,7 +2575,7 @@ static void pollBootButton() {
   const uint32_t now = millis();
   if (pressed && !down && now - downMs > 40) {
     down = true; held = false; downMs = now;
-    wakeOnly = wakeFromInput();
+    wakeOnly = wakeFromInput(true);
   } else if (pressed && down && !held &&
              now - downMs >= (screen == SCR_ABOUT && !screenLocked ? ABOUT_HOLD_MS : HOLD_MS)) {
     held = true;                              // hold: Settings, or back to main (also right after waking)
@@ -2558,7 +2599,8 @@ static void pollBootButton() {
 }
 
 static void pollPwrButton() {
-  static bool down = false, wakeOnly = false;
+  static bool down = false, wakeOnly = false, wasLocked = false;
+  static PowerState wasState = PS_ACTIVE;
   static uint32_t downMs = 0, lastPoll = 0;
   const uint32_t now = millis();
   if (now - lastPoll < 25) return;
@@ -2566,15 +2608,26 @@ static void pollPwrButton() {
   const bool pressed = pwrPressed();
   if (pressed && !down) {
     down = true; downMs = now;
-    wakeOnly = wakeFromInput();
+    wasLocked = screenLocked; wasState = pstate;   // to put back if the power off is let go
+    wakeOnly = wakeFromInput(true);
   } else if (pressed && down && now - downMs >= 1000 && screen != SCR_POWEROFF) {
-    if (screenLocked) { unlockScreen(); setPowerState(PS_ACTIVE); }
+    if (pstate != PS_ACTIVE) setPowerState(PS_ACTIVE);
+    screenLocked = false; blindY = 0;         // show the power off screen (lock put back on release)
     goScreen(SCR_POWEROFF);                   // AXP2101 cuts power at 4 s
   } else if (!pressed && down) {
     down = false;
     lastInputMs = now;
-    if (screen == SCR_POWEROFF) goScreen(SCR_MAIN);
-    else if (!wakeOnly && !screenLocked && now - downMs < 500) toggleLights();
+    if (screen == SCR_POWEROFF) {             // let go in time: back to how it was
+      goScreen(SCR_MAIN);
+      if (wasLocked) lockScreen();
+      if (wasState == PS_DIM) {
+        lastInputMs = now - DIM_AFTER_MS;
+        setPowerState(PS_DIM);
+      } else if (wasState == PS_OFF) {
+        lastInputMs = now - OFF_AFTER_MS;
+        setPowerState(PS_OFF);
+      }
+    } else if (!wakeOnly && !screenLocked && now - downMs < 500) toggleLights();
   }
 }
 
@@ -2750,7 +2803,9 @@ static void quietIdleChips() {
 // --------------------------------- Setup -----------------------------------
 void setup() {
   const bool fromSleep = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0;
+  Serial.setTxBufferSize(4096);   // room for the start-up log, since prints never wait
   Serial.begin(115200);
+  Serial.setTxTimeoutMs(0);   // never wait on USB: a port left open but unread would stall each print
   if (!fromSleep) delay(300);
   Serial.printf("\n=== SkidFx ESPNOW Remote v%s (%s) ===\n", FW_VERSION, fromSleep ? "wake" : "power on");
   pinMode(BOOT_BTN, INPUT_PULLUP);
@@ -2789,8 +2844,13 @@ void setup() {
   if (pmuReady) {
     pmu.enableBattDetection();
     pmu.enableBattVoltageMeasure();
-    pmu.enableVbusVoltageMeasure();
     pmu.enableGauge();
+    // Measurements the remote never reads: off (USB is the VBUS status bit).
+    // TS = battery thermistor input; the battery has none.
+    pmu.disableVbusVoltageMeasure();
+    pmu.disableSystemVoltageMeasure();
+    pmu.disableTemperatureMeasure();
+    pmu.disableTSPinMeasure();
     pmu.setPowerKeyPressOffTime(XPOWERS_POWEROFF_4S);
     readBattery();
   }
@@ -2842,6 +2902,7 @@ void setup() {
 void loop() {
   if (moduleRun()) return;   // module
   pollTx();
+  radioIdleOff();
   pollTouch();
   pollBootButton();
   pollPwrButton();
@@ -2869,7 +2930,14 @@ void loop() {
   timedOn = timed;
 
   stepBlindAnim();
+  // Lit and nothing to draw: idle slowly; full speed only while drawing (and
+  // for the whole blind animation). OTA / update screens keep their speed.
+  // Waits 0.5 s after the last draw so steady redraws (hold ring) don't flip it.
+  static uint32_t lastDrawMs = 0;
+  const bool keepSpeed = screen == SCR_OTA || screen == SCR_UPDATE;
   if (uiDirty && pstate != PS_OFF) {
+    if (pstate == PS_ACTIVE && getCpuFrequencyMhz() != CPU_ACTIVE_MHZ) setCpuFrequencyMhz(CPU_ACTIVE_MHZ);
+    lastDrawMs = now;
     uiDirty = false;
     switch (screen) {
       case SCR_MAIN: drawMain(); break;
@@ -2885,6 +2953,9 @@ void loop() {
       case SCR_SLOTS: drawSlots(); break;
     }
   }
+  if (pstate == PS_ACTIVE && !uiDirty && !blindAnim && !keepSpeed && now - lastDrawMs > 500 &&
+      getCpuFrequencyMhz() != CPU_IDLE_MHZ)
+    setCpuFrequencyMhz(CPU_IDLE_MHZ);
 
   if (pstate == PS_OFF && !onUsb && !fingerDown) lightNap();
   else delay(pstate == PS_ACTIVE ? 2 : 20);
