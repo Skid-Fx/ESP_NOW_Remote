@@ -69,7 +69,7 @@
 #include "instagram_icon.h"
 
 // ============================ USER CONFIG ==================================
-static const char *FW_VERSION = "1.0.0";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
+static const char *FW_VERSION = "1.0.1";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
 // SkidFx firmware updater identity (protocol 1, same as RevLink). The C model
 // with built-in battery gets its own hardware id when its build exists.
 static const char *PRODUCT_NAME = "Remote";
@@ -1739,6 +1739,7 @@ static bool otaJoin(int pctTo) {
   WiFi.persistent(false);
   WiFi.setAutoReconnect(true);
   WiFi.begin(otaSsid, otaPass);
+  WiFi.setSleep(false);          // no Wi-Fi power saving: downloads are several times faster
   const uint32_t t0 = millis();
   int lastPct = -1;
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) {
@@ -1843,7 +1844,8 @@ static void otaInstall() {
   psa_crypto_init();
   psa_hash_operation_t sha = PSA_HASH_OPERATION_INIT;
   psa_hash_setup(&sha, PSA_ALG_SHA_256);
-  uint8_t *buf = (uint8_t *)malloc(4096);
+  static constexpr int OTA_BUF = 16384;
+  uint8_t *buf = (uint8_t *)malloc(OTA_BUF);
   NetworkClient *s = http.getStreamPtr();
   int done = 0, lastPct = -1;
   uint32_t lastData = millis();
@@ -1851,7 +1853,7 @@ static void otaInstall() {
   while (ok && done < len) {
     const int avail = s->available();
     if (avail > 0) {
-      const int n = s->readBytes(buf, min(avail, 4096));
+      const int n = s->readBytes(buf, min(avail, OTA_BUF));
       if (n <= 0) continue;
       if ((int)Update.write(buf, n) != n) { ok = false; break; }
       psa_hash_update(&sha, buf, n);
@@ -1862,7 +1864,7 @@ static void otaInstall() {
     } else if (!http.connected() || millis() - lastData > 20000) {
       ok = false;
     } else {
-      delay(2);
+      delay(1);
     }
   }
   free(buf);
