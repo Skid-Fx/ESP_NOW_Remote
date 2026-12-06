@@ -42,6 +42,9 @@
 #include <Wire.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
+#include <NetworkClientSecure.h>
+#include <Update.h>
+#include <psa/crypto.h>
 #include <Preferences.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
@@ -66,7 +69,7 @@
 #include "instagram_icon.h"
 
 // ============================ USER CONFIG ==================================
-static const char *FW_VERSION = "2.0.0";      // MAJOR.MINOR.PATCH (SkidFx updater compares these)
+static const char *FW_VERSION = "1.0.0";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
 // SkidFx firmware updater identity (protocol 1, same as RevLink). The C model
 // with built-in battery gets its own hardware id when its build exists.
 static const char *PRODUCT_NAME = "Remote";
@@ -80,8 +83,7 @@ static constexpr uint8_t DIM_BRIGHTNESS = 20;        // dimmed screen
 static constexpr uint32_t DIM_AFTER_MS = 15000;      // idle -> dim + radio off (battery)
 static constexpr uint32_t DIM_AFTER_USB_MS = 60000;  // idle -> dim when on USB (never turns off)
 static constexpr uint32_t OFF_AFTER_MS = 30000;      // idle -> screen off
-static constexpr uint32_t SLEEP_AFTER_MS = 180000;   // no touch/button/motion -> deep sleep
-static constexpr bool WAKE_SCREEN_ON_PICKUP = true;  // lift the remote to light the screen
+static constexpr uint32_t SLEEP_AFTER_MS = 180000;   // no touch/button -> deep sleep
 static constexpr uint32_t SPLASH_MS = 900;
 static constexpr uint32_t CPU_ACTIVE_MHZ = 240;      // fast drawing while in use
 static constexpr uint32_t CPU_IDLE_MHZ = 80;         // dimmed / screen off
@@ -390,6 +392,11 @@ static bool synced = false;
 static char ctrlName[33] = "";
 static char wifiSsid[33] = "";
 static char wifiPass[65] = "";
+// Second network, with internet (home Wi-Fi or a phone hotspot), used only by
+// "Check for updates".
+static char otaSsid[33] = "";
+static char otaPass[65] = "";
+static bool netsForOta = false;    // network picker / keyboard are choosing the update network
 static uint8_t espChannel = DEFAULT_CHANNEL;
 
 static const PresetEntry *presetById(int id) {
@@ -425,6 +432,8 @@ static void loadSettings() {
   prefs.getString("pass", wifiPass, sizeof(wifiPass));
   prefs.getString("ctrl", ctrlName, sizeof(ctrlName));
   prefs.getString("pin", ctrlPin, sizeof(ctrlPin));
+  prefs.getString("ussid", otaSsid, sizeof(otaSsid));
+  prefs.getString("upass", otaPass, sizeof(otaPass));
   bootId = prefs.getInt("boot", 0);
   needResync = prefs.getUChar("rjv", 0) < REMOTE_JSON_VER;
   presets.clear();
@@ -450,6 +459,13 @@ static void saveWifi() {
   prefs.begin("wledremote", false);
   prefs.putString("ssid", wifiSsid);
   prefs.putString("pass", wifiPass);
+  prefs.end();
+}
+
+static void saveOtaWifi() {
+  prefs.begin("wledremote", false);
+  prefs.putString("ussid", otaSsid);
+  prefs.putString("upass", otaPass);
   prefs.end();
 }
 
@@ -658,7 +674,6 @@ static int bootPickId = -1;       // preset waiting for the start-up confirm
 
 static PowerState pstate = PS_ACTIVE;
 static uint32_t lastInputMs = 0;  // touch or button
-static uint32_t lastMotionMs = 0;
 
 static void setStatus(const char *s, uint32_t ms = 1500) {
   strlcpy(statusText, s, sizeof(statusText));
@@ -667,6 +682,7 @@ static void setStatus(const char *s, uint32_t ms = 1500) {
 }
 
 static void goScreen(Screen s);
+static void lockTouchUntilLift();
 
 // ------------------------------ Main screen --------------------------------
 static constexpr float RING_R = 162.0f;   // buttons reach radius 218
@@ -937,16 +953,17 @@ static void finishList(const ScrollList &L) {
 
 // ------------------------------ Menu screen --------------------------------
 // Factory reset sits last, away from the everyday buttons.
-enum { MENU_SYNC, MENU_WIFI, MENU_CLEAR, MENU_BACK, MENU_ABOUT, MENU_RESET };
-static const char *MENU_ITEMS[6] = {"Sync presets", "Wi-Fi", "Clear sync", "Back", "About", "Factory reset"};
+enum { MENU_SYNC, MENU_WIFI, MENU_CLEAR, MENU_BACK, MENU_ABOUT, MENU_OTA, MENU_RESET, MENU_COUNT };
+static const char *MENU_ITEMS[MENU_COUNT] = {"Sync presets", "Wi-Fi", "Clear sync", "Back", "About",
+                                             "Check for updates", "Factory reset"};
 // Tall buttons for big fingers. Four fit (Back is the 4th); About peeks in and
-// Factory reset is only reachable by scrolling down.
-static ScrollList menuList = {84, 398, 83, 300, 62, 72, 6, 0};
+// the rest are reached by scrolling down.
+static ScrollList menuList = {84, 398, 83, 300, 62, 72, MENU_COUNT, 0};
 static Rect menuRect(int i) { return menuList.item(i); }
 
 static void drawMenu() {
   gfx->fillScreen(BLACK);
-  for (int i = 0; i < 6; ++i) {
+  for (int i = 0; i < MENU_COUNT; ++i) {
     if (!menuList.visible(i)) continue;
     char label[48];
     uint16_t ring = GREY, ink = WHITE, fill = PANEL_C;
@@ -1105,8 +1122,8 @@ static void drawNets(const char *msg = nullptr) {
     for (int i = 0; i < (int)nets.size(); ++i) {
       if (!netList.visible(i)) continue;
       const Rect r = netList.item(i);
-      const bool isWled = nets[i].ssid.startsWith("WLED");
-      const bool current = nets[i].ssid == wifiSsid;
+      const bool isWled = !netsForOta && nets[i].ssid.startsWith("WLED");   // controller networks stand out
+      const bool current = nets[i].ssid == (netsForOta ? otaSsid : wifiSsid);
       const bool pr = pressedButton == i;
       pill(r, pr ? WHITE : (current ? rgb(20, 70, 110) : PANEL_C), isWled ? ACCENT : GREY);
       char line[48];
@@ -1115,7 +1132,7 @@ static void drawNets(const char *msg = nullptr) {
     }
     finishList(netList);
   }
-  drawLine("Choose network", CX, 70, ACCENT, 320, &FreeSansBold12pt7b);
+  drawLine(netsForOta ? "Wi-Fi for updates" : "Choose network", CX, 70, ACCENT, 320, &FreeSansBold12pt7b);
   if (!msg) {
     button(NET_RESCAN, "Rescan", PANEL_C, GREY, WHITE, pressedButton == NET_RESCAN_ID);
     button(NET_BACK, "Back", PANEL_C, GREY, WHITE, pressedButton == NET_BACK_ID);
@@ -1190,7 +1207,8 @@ static void drawKeys() {
 
 static void openKeyboard(const String &ssid) {
   strlcpy(keySsid, ssid.c_str(), sizeof(keySsid));
-  if (ssid == wifiSsid && wifiPass[0]) strlcpy(keyText, wifiPass, sizeof(keyText));
+  if (netsForOta) strlcpy(keyText, ssid == otaSsid ? otaPass : "", sizeof(keyText));
+  else if (ssid == wifiSsid && wifiPass[0]) strlcpy(keyText, wifiPass, sizeof(keyText));
   else if (ssid.startsWith("WLED")) strlcpy(keyText, DEFAULT_WLED_PASS, sizeof(keyText));
   else keyText[0] = 0;
   keyMode = 0;
@@ -1605,6 +1623,278 @@ static bool setBootPreset(int id) {
   return ok;
 }
 
+// --------------------------- Check for updates ------------------------------
+// Joins the update network (home Wi-Fi or a phone hotspot), asks GitHub for
+// the latest release of this project and, if it is newer, offers to install
+// its "ESP_NOW_Remote-<hardware>.bin". The download is checked against
+// GitHub's root certificates and the release's SHA-256 before the new
+// firmware is allowed to boot; the old firmware stays in the other slot.
+static const char *OTA_RELEASE_API = "https://api.github.com/repos/Skid-Fx/ESP_NOW_Remote/releases/latest";
+static constexpr int OTA_MIN_BATTERY = 30;   // % needed on battery to start an install
+enum OtaState { OTA_IDLE, OTA_NO_WIFI, OTA_UPTODATE, OTA_AVAILABLE, OTA_ERROR };
+static OtaState otaState = OTA_IDLE;
+static char otaNewVer[16] = "";
+static char otaMsg[64] = "";
+static char otaSha[65] = "";       // expected SHA-256 (hex), empty if GitHub gave none
+static String otaUrl;
+static int otaSize = 0;
+static const Rect OTA_WIFI_R = {83, 128, 300, 54};
+static const Rect OTA_LEFT_R = {78, 330, 145, 50};
+static const Rect OTA_RIGHT_R = {243, 330, 145, 50};
+
+extern const uint8_t x509_crt_bundle_start[] asm("_binary_x509_crt_bundle_start");
+extern const uint8_t x509_crt_bundle_end[] asm("_binary_x509_crt_bundle_end");
+
+static void drawOta() {
+  gfx->fillScreen(BLACK);
+  drawLine("Updates", CX, 62, ACCENT, 300, &FreeSansBold12pt7b);
+  char t[48];
+  snprintf(t, sizeof(t), "This remote: v%s", FW_VERSION);
+  drawLine(t, CX, 98, GREY, 300, &FreeSansBold9pt7b);
+  snprintf(t, sizeof(t), "Wi-Fi: %s", otaSsid[0] ? otaSsid : "choose");
+  button(OTA_WIFI_R, t, PANEL_C, otaSsid[0] ? GREY : ACCENT, WHITE, pressedButton == 0);
+  switch (otaState) {
+    case OTA_NO_WIFI:
+      drawWrapped("Choose a Wi-Fi with internet:", CX, 228, WHITE, 330, &FreeSansBold12pt7b, &FreeSansBold9pt7b, 26);
+      drawWrapped("home Wi-Fi or a phone hotspot", CX, 262, GREY, 330, &FreeSansBold9pt7b, nullptr, 22);
+      break;
+    case OTA_UPTODATE:
+      drawLine("Up to date", CX, 236, GREEN, 340, &FreeSansBold18pt7b);
+      break;
+    case OTA_AVAILABLE:
+      drawLine("Update available", CX, 226, ACCENT, 340, &FreeSansBold18pt7b);
+      snprintf(t, sizeof(t), "Version %s", otaNewVer);
+      drawLine(t, CX, 270, WHITE, 300, &FreeSansBold12pt7b);
+      break;
+    case OTA_ERROR:
+      drawWrapped(otaMsg, CX, 246, RED, 330, &FreeSansBold12pt7b, &FreeSansBold9pt7b, 28);
+      break;
+    default:
+      break;
+  }
+  if (otaState == OTA_AVAILABLE) {
+    button(OTA_LEFT_R, "Not now", PANEL_C, GREY, WHITE, pressedButton == 1);
+    button(OTA_RIGHT_R, "Update", rgb(15, 55, 25), GREEN, WHITE, pressedButton == 2);
+  } else {
+    button(OTA_LEFT_R, "Back", PANEL_C, GREY, WHITE, pressedButton == 1);
+    if (otaSsid[0]) button(OTA_RIGHT_R, "Check", rgb(20, 70, 110), ACCENT, WHITE, pressedButton == 2);
+  }
+  if (!onUsb && batteryPct >= 0 && batteryPct < OTA_MIN_BATTERY)
+    drawLine("Charge to 30% to update", CX, 410, AMBER, 300, &FreeSansBold9pt7b);
+  presentFrame();
+}
+
+static int otaHit(int x, int y) {
+  if (OTA_WIFI_R.hit(x, y)) return 0;
+  if (OTA_LEFT_R.hit(x, y)) return 1;
+  if (OTA_RIGHT_R.hit(x, y) && (otaState == OTA_AVAILABLE || otaSsid[0])) return 2;
+  return -1;
+}
+
+// Tiny JSON helpers for GitHub's reply: the value of "key" after index from.
+static int jsonValueAt(const String &js, const char *key, int from) {
+  const String k = String("\"") + key + "\"";
+  int i = js.indexOf(k, from);
+  if (i < 0) return -1;
+  i += k.length();
+  while (i < (int)js.length() && isspace((unsigned char)js[i])) ++i;
+  if (i >= (int)js.length() || js[i] != ':') return -1;
+  ++i;
+  while (i < (int)js.length() && isspace((unsigned char)js[i])) ++i;
+  return i < (int)js.length() ? i : -1;
+}
+static String jsonStr(const String &js, const char *key, int from) {
+  const int i = jsonValueAt(js, key, from);
+  if (i < 0 || js[i] != '"') return "";
+  const int e = js.indexOf('"', i + 1);
+  return e > i ? js.substring(i + 1, e) : "";
+}
+static long jsonNum(const String &js, const char *key, int from) {
+  const int i = jsonValueAt(js, key, from);
+  return i < 0 ? -1 : js.substring(i, i + 12).toInt();
+}
+
+// "v2.1.0" or "2.1.0" -> {2, 1, 0}
+static void parseVer(const char *s, int v[3]) {
+  v[0] = v[1] = v[2] = 0;
+  if (*s == 'v' || *s == 'V') ++s;
+  sscanf(s, "%d.%d.%d", &v[0], &v[1], &v[2]);
+}
+static bool verNewer(const char *a, const char *b) {
+  int x[3], y[3];
+  parseVer(a, x); parseVer(b, y);
+  for (int i = 0; i < 3; ++i) if (x[i] != y[i]) return x[i] > y[i];
+  return false;
+}
+
+static void otaSecure(NetworkClientSecure &c) {
+  c.setCACertBundle(x509_crt_bundle_start, x509_crt_bundle_end - x509_crt_bundle_start);
+  c.setTimeout(20);
+}
+
+static bool otaJoin(int pctTo) {
+  radioDown();
+  setCpuFrequencyMhz(CPU_ACTIVE_MHZ);
+  esp_wifi_start();
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(otaSsid, otaPass);
+  const uint32_t t0 = millis();
+  int lastPct = -1;
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) {
+    if (millis() - t0 > 10000 && WiFi.status() == WL_CONNECT_FAILED) WiFi.begin(otaSsid, otaPass);
+    const int pct = (millis() - t0) * pctTo / 20000;
+    if (pct != lastPct) { syncProgress(pct); lastPct = pct; }
+    delay(100);
+  }
+  Serial.printf("OTA: Wi-Fi \"%s\" %s\n", otaSsid, WiFi.status() == WL_CONNECTED ? "joined" : "failed");
+  return WiFi.status() == WL_CONNECTED;
+}
+
+static void otaLeave() {
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect(false, true);
+  delay(50);
+  esp_wifi_stop();
+  setCpuFrequencyMhz(CPU_ACTIVE_MHZ);
+  lastInputMs = millis();
+  lockTouchUntilLift();
+  goScreen(SCR_OTA);
+}
+
+static void otaFail(const char *msg) {
+  Serial.printf("OTA: %s\n", msg);
+  strlcpy(otaMsg, msg, sizeof(otaMsg));
+  otaState = OTA_ERROR;
+  otaLeave();
+}
+
+static void otaCheck() {
+  if (!otaSsid[0]) { otaState = OTA_NO_WIFI; goScreen(SCR_OTA); return; }
+  progTitle = "Checking"; progDone = "Checked"; progFail = "Check failed";
+  syncProgress(0);
+  if (!otaJoin(50)) {
+    char m[64]; snprintf(m, sizeof(m), "Could not join %s", otaSsid);
+    otaFail(m);
+    return;
+  }
+  syncProgress(60);
+  String js;
+  int code;
+  {
+    NetworkClientSecure client;
+    otaSecure(client);
+    HTTPClient http;
+    http.setTimeout(15000);
+    http.setUserAgent(String("SkidFx-Remote/") + FW_VERSION);
+    if (!http.begin(client, OTA_RELEASE_API)) { otaFail("Could not reach SkidFx updates"); return; }
+    http.addHeader("Accept", "application/vnd.github+json");
+    code = http.GET();
+    if (code == 200) js = http.getString();
+    http.end();
+  }
+  Serial.printf("OTA: release check HTTP %d, %u bytes\n", code, (unsigned)js.length());
+  syncProgress(85);
+  if (code == 404) { otaFail("No updates published yet"); return; }
+  if (code != 200 || !js.length()) { otaFail("Could not reach SkidFx updates. Check the internet."); return; }
+  const String tag = jsonStr(js, "tag_name", 0);
+  if (!tag.length()) { otaFail("Could not read the update"); return; }
+  int v[3]; parseVer(tag.c_str(), v);
+  snprintf(otaNewVer, sizeof(otaNewVer), "%d.%d.%d", v[0], v[1], v[2]);
+  if (!verNewer(otaNewVer, FW_VERSION)) {
+    Serial.printf("OTA: latest %s, this %s: up to date\n", otaNewVer, FW_VERSION);
+    otaState = OTA_UPTODATE;
+    otaLeave();
+    return;
+  }
+  const String want = String("\"ESP_NOW_Remote-") + PRODUCT_HARDWARE + ".bin\"";
+  const int a = js.indexOf(want);
+  if (a < 0) { otaFail("No update for this remote model yet"); return; }
+  otaUrl = jsonStr(js, "browser_download_url", a);
+  otaSize = jsonNum(js, "size", a);
+  const String dg = jsonStr(js, "digest", a);
+  if (dg.startsWith("sha256:") && dg.length() == 71 && js.indexOf(want, a + 1) < 0) strlcpy(otaSha, dg.c_str() + 7, sizeof(otaSha));
+  else otaSha[0] = 0;
+  Serial.printf("OTA: %s available, %d bytes, sha %s\n  %s\n", otaNewVer, otaSize, otaSha[0] ? otaSha : "-", otaUrl.c_str());
+  if (!otaUrl.startsWith("https://")) { otaFail("Could not read the update"); return; }
+  otaState = OTA_AVAILABLE;
+  otaLeave();
+}
+
+static void otaInstall() {
+  if (!onUsb && batteryPct >= 0 && batteryPct < OTA_MIN_BATTERY) { otaFail("Charge the remote to 30% first"); return; }
+  progTitle = "Updating"; progDone = "Updated"; progFail = "Update failed";
+  syncProgress(0);
+  if (!otaJoin(8)) { char m[64]; snprintf(m, sizeof(m), "Could not join %s", otaSsid); otaFail(m); return; }
+  NetworkClientSecure client;
+  otaSecure(client);
+  HTTPClient http;
+  http.setTimeout(20000);
+  http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);   // GitHub hands the file out from its storage host
+  http.setUserAgent(String("SkidFx-Remote/") + FW_VERSION);
+  if (!http.begin(client, otaUrl)) { otaFail("Could not reach SkidFx updates"); return; }
+  const int code = http.GET();
+  int len = http.getSize();
+  Serial.printf("OTA: download HTTP %d, %d bytes\n", code, len);
+  if (code != 200) { http.end(); otaFail("Download failed. Try again."); return; }
+  if (len <= 0) len = otaSize;
+  if (len <= 0 || (otaSize > 0 && len != otaSize)) { http.end(); otaFail("Download failed. Try again."); return; }
+  if (!Update.begin(len)) { http.end(); otaFail("Update does not fit this remote"); return; }
+  psa_crypto_init();
+  psa_hash_operation_t sha = PSA_HASH_OPERATION_INIT;
+  psa_hash_setup(&sha, PSA_ALG_SHA_256);
+  uint8_t *buf = (uint8_t *)malloc(4096);
+  NetworkClient *s = http.getStreamPtr();
+  int done = 0, lastPct = -1;
+  uint32_t lastData = millis();
+  bool ok = buf != nullptr;
+  while (ok && done < len) {
+    const int avail = s->available();
+    if (avail > 0) {
+      const int n = s->readBytes(buf, min(avail, 4096));
+      if (n <= 0) continue;
+      if ((int)Update.write(buf, n) != n) { ok = false; break; }
+      psa_hash_update(&sha, buf, n);
+      done += n;
+      lastData = millis();
+      const int pct = 10 + (int)((int64_t)done * 85 / len);
+      if (pct != lastPct) { syncProgress(pct); lastPct = pct; }
+    } else if (!http.connected() || millis() - lastData > 20000) {
+      ok = false;
+    } else {
+      delay(2);
+    }
+  }
+  free(buf);
+  http.end();
+  uint8_t digest[32] = {};
+  size_t dlen = 0;
+  if (psa_hash_finish(&sha, digest, sizeof(digest), &dlen) != PSA_SUCCESS) psa_hash_abort(&sha);
+  char hex[65];
+  for (int i = 0; i < 32; ++i) snprintf(hex + i * 2, 3, "%02x", digest[i]);
+  Serial.printf("OTA: received %d of %d bytes, sha %s\n", done, len, hex);
+  if (!ok || done != len) { Update.abort(); otaFail("Download interrupted. Try again."); return; }
+  if (otaSha[0] && strcasecmp(hex, otaSha) != 0) { Update.abort(); otaFail("Download was damaged. Try again."); return; }
+  if (!Update.end(true)) {
+    Serial.printf("OTA: Update.end error %u\n", Update.getError());
+    otaFail("Update could not be installed");
+    return;
+  }
+  syncProgress(100);
+  drawLine("Restarting...", CX, 320, GREY, 300, &FreeSansBold12pt7b);
+  presentFrame();
+  Serial.println("OTA: done, restarting");
+  WiFi.disconnect(false, true);
+  delay(1500);
+  ESP.restart();
+}
+
+static void openUpdates() {
+  otaState = otaSsid[0] ? OTA_IDLE : OTA_NO_WIFI;
+  goScreen(SCR_OTA);
+  if (otaSsid[0]) otaCheck();
+}
+
 // ------------------------------- Actions -----------------------------------
 static void triggerPreset(int id) {
   if (!idUsable(id)) { setStatus(synced ? "Empty" : "Sync to use"); return; }
@@ -1686,7 +1976,7 @@ static void goDeepSleep() {
   panel->displayOff();
   lcdBus->beginWrite(); lcdBus->writeC8D8(0x4F, 0x01); lcdBus->endWrite();   // CO5300 deep standby (left by reset at wake)
   if (touchReady) touch.sleep();
-  if (imuReady) imu.disableAccelerometer();
+  if (imuReady) imu.powerDown();
   while (digitalRead(BOOT_BTN) == LOW) delay(10);
   rtc_gpio_pullup_en(GPIO_NUM_0);
   rtc_gpio_pulldown_dis(GPIO_NUM_0);
@@ -1695,7 +1985,7 @@ static void goDeepSleep() {
 }
 
 // Light sleep while the screen is off on battery: wake on BOOT, touch, or
-// a 250 ms timer for PWR / motion polling.
+// a 250 ms timer for PWR polling.
 static void lightNap() {
   esp_sleep_enable_timer_wakeup(250000);
   gpio_wakeup_enable(GPIO_NUM_0, GPIO_INTR_LOW_LEVEL);
@@ -1799,6 +2089,8 @@ static int hitTestScreen(int x, int y) {
       return menuList.hit(x, y);
     case SCR_ABOUT:
       return Rect{158, 380, 150, 44}.hit(x, y) ? 0 : -1;
+    case SCR_OTA:
+      return otaHit(x, y);
     case SCR_CONFIRM:
       return CONF_NO.hit(x, y) ? 0 : (CONF_YES.hit(x, y) ? 1 : -1);
     case SCR_NETS:
@@ -1825,7 +2117,8 @@ static void activate(int b) {
   switch (screen) {
     case SCR_MENU:
       if (b == MENU_SYNC) { if (wifiSsid[0]) runSync(); else setStatus("Choose Wi-Fi first"); }
-      else if (b == MENU_WIFI) { goScreen(SCR_NETS); scanNets(); }
+      else if (b == MENU_WIFI) { netsForOta = false; goScreen(SCR_NETS); scanNets(); }
+      else if (b == MENU_OTA) openUpdates();
       else if (b == MENU_CLEAR) { if (synced) { confirmWhat = CONFIRM_CLEAR; goScreen(SCR_CONFIRM); } }
       else if (b == MENU_ABOUT) goScreen(SCR_ABOUT);
       else if (b == MENU_RESET) { confirmWhat = CONFIRM_RESET; goScreen(SCR_CONFIRM); }
@@ -1833,6 +2126,11 @@ static void activate(int b) {
       break;
     case SCR_ABOUT:
       goScreen(SCR_MENU);
+      break;
+    case SCR_OTA:
+      if (b == 0) { netsForOta = true; goScreen(SCR_NETS); scanNets(); }
+      else if (b == 1) goScreen(SCR_MENU);              // Back / Not now: just close
+      else if (b == 2) { if (otaState == OTA_AVAILABLE) otaInstall(); else otaCheck(); }
       break;
     case SCR_CONFIRM:
       if (confirmWhat == CONFIRM_BOOT) {
@@ -1849,9 +2147,16 @@ static void activate(int b) {
       break;
     case SCR_NETS:
       if (b == NET_RESCAN_ID) { scanNets(); break; }
-      if (b == NET_BACK_ID) { goScreen(SCR_MENU); break; }
+      if (b == NET_BACK_ID) { goScreen(netsForOta ? SCR_OTA : SCR_MENU); netsForOta = false; break; }
       if (b >= 0 && b < (int)nets.size()) {
-        if (nets[b].open) {
+        if (nets[b].open && netsForOta) {
+          strlcpy(otaSsid, nets[b].ssid.c_str(), sizeof(otaSsid));
+          otaPass[0] = 0;
+          saveOtaWifi();
+          netsForOta = false;
+          goScreen(SCR_OTA);
+          otaCheck();
+        } else if (nets[b].open) {
           strlcpy(wifiSsid, nets[b].ssid.c_str(), sizeof(wifiSsid));
           wifiPass[0] = 0;
           saveWifi();
@@ -1885,6 +2190,15 @@ static void activate(int b) {
       } else if (b == 200) keyMode = (keyMode + 1) % 3;
       else if (b == 201) { const size_t len = strlen(keyText); if (len < sizeof(keyText) - 1) { keyText[len] = ' '; keyText[len + 1] = 0; } }
       else if (b == 202) { const size_t len = strlen(keyText); if (len) keyText[len - 1] = 0; }
+      else if (b == 203 && netsForOta) {
+        strlcpy(otaSsid, keySsid, sizeof(otaSsid));
+        strlcpy(otaPass, keyText, sizeof(otaPass));
+        saveOtaWifi();
+        netsForOta = false;
+        goScreen(SCR_OTA);
+        otaCheck();
+        break;
+      }
       else if (b == 203) {
         strlcpy(wifiSsid, keySsid, sizeof(wifiSsid));
         strlcpy(wifiPass, keyText, sizeof(wifiPass));
@@ -2144,26 +2458,6 @@ static void pollPwrButton() {
   }
 }
 
-static void pollMotion() {
-  static uint32_t lastPoll = 0;
-  static float px = 0, py = 0, pz = 0;
-  static bool havePrev = false;
-  const uint32_t now = millis();
-  if (!imuReady || now - lastPoll < 250) return;
-  lastPoll = now;
-  float x, y, z;
-  if (!imu.getAccelerometer(x, y, z)) return;
-  if (havePrev) {
-    const float d = sqrtf((x - px) * (x - px) + (y - py) * (y - py) + (z - pz) * (z - pz));
-    if (d > 0.06f) lastMotionMs = now;
-    if (WAKE_SCREEN_ON_PICKUP && d > 0.25f && pstate == PS_OFF) {
-      lastInputMs = now;
-      setPowerState(screenLocked ? PS_DIM : PS_ACTIVE);
-    }
-  }
-  px = x; py = y; pz = z; havePrev = true;
-}
-
 // Serial is line based: each command ends with LF or CRLF.
 //   SKIDFX_INFO   -> SKIDFX_INFO {"protocol":1,"product":"Remote","hardware":"A175","firmware":"2.0.0"}
 //   SKIDFX_UPDATE -> SKIDFX_UPDATE OK, and the screen shows "Updating" for up to 30 s
@@ -2204,7 +2498,9 @@ static void handleCommand(const char *cmd) {
     setStatus(simBattery ? "Test: battery mode" : "Test: USB mode", 3000);
   }
   else if (c == 'l') { if (screenLocked) unlockScreen(); else lockScreen(); }
-  else if (c == 'h') Serial.println("l=lock  i=info  j=remote.json  p=lights  n=page  1-8=preset  s=sync  g/G=GPS wake/sleep  b=battery sim");
+  else if (c == 'u') openUpdates();
+  else if (c == 'U') { if (otaState == OTA_AVAILABLE) otaInstall(); else Serial.println("OTA: no update waiting (run u first)"); }
+  else if (c == 'h') Serial.println("u=check updates  U=install update  l=lock  i=info  j=remote.json  p=lights  n=page  1-8=preset  s=sync  g/G=GPS wake/sleep  b=battery sim");
 }
 
 static void pollSerial() {
@@ -2381,10 +2677,7 @@ void setup() {
   Wire.setClock(400000);
 
   imuReady = imu.begin(Wire, QMI8658_L_SLAVE_ADDRESS, I2C_SDA, I2C_SCL);
-  if (imuReady) {
-    imu.configAccelerometer(SensorQMI8658::ACC_RANGE_2G, SensorQMI8658::ACC_ODR_LOWPOWER_21Hz, SensorQMI8658::LPF_MODE_0);
-    imu.enableAccelerometer();
-  }
+  if (imuReady) imu.powerDown();               // motion sensor not used: keep it asleep
   Wire.setClock(400000);
   quietIdleChips();
   Serial.printf("touch %d, pmu %d, imu %d\n", touchReady, pmuReady, imuReady);
@@ -2418,7 +2711,7 @@ void setup() {
   if (synced && needResync) setStatus("Please re-sync", 8000);
   while (millis() - splashStart < SPLASH_MS) delay(10);
   while (digitalRead(BOOT_BTN) == LOW) delay(10);   // the wake press does nothing else
-  lastInputMs = lastMotionMs = millis();
+  lastInputMs = millis();
   pstate = PS_ACTIVE;
   if (!fromSleep) screenLocked = false;
   if (screenLocked) blindY = BLIND_CLOSED;     // woke by a press: show the locked screen, lit
@@ -2430,7 +2723,6 @@ void loop() {
   pollTouch();
   pollBootButton();
   pollPwrButton();
-  pollMotion();
   pollSerial();
 
   const uint32_t now = millis();
@@ -2446,7 +2738,7 @@ void loop() {
   const uint32_t idle = now - lastInputMs;
   if (pstate == PS_ACTIVE && idle > (onUsb ? DIM_AFTER_USB_MS : DIM_AFTER_MS)) setPowerState(PS_DIM);
   if (pstate == PS_DIM && idle > OFF_AFTER_MS && !onUsb) setPowerState(PS_OFF);   // on USB: stay dimmed
-  const uint32_t still = now - max(lastInputMs, lastMotionMs);
+  const uint32_t still = now - lastInputMs;
   if (pstate == PS_OFF && !onUsb && still > SLEEP_AFTER_MS) goDeepSleep();
 
   static bool timedOn = false;
@@ -2467,6 +2759,7 @@ void loop() {
       case SCR_CONFIRM: drawConfirm(); break;
       case SCR_POWEROFF: drawPowerOff(); break;
       case SCR_UPDATE: drawUpdating(); break;
+      case SCR_OTA: drawOta(); break;
     }
   }
 
