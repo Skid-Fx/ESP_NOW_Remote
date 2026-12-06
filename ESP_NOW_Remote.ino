@@ -69,7 +69,7 @@
 #include "instagram_icon.h"
 
 // ============================ USER CONFIG ==================================
-static const char *FW_VERSION = "1.0.1";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
+static const char *FW_VERSION = "1.0.2";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
 // SkidFx firmware updater identity (protocol 1, same as RevLink). The C model
 // with built-in battery gets its own hardware id when its build exists.
 static const char *PRODUCT_NAME = "Remote";
@@ -1658,6 +1658,9 @@ static void drawOta() {
       drawWrapped("Choose a Wi-Fi with internet:", CX, 228, WHITE, 330, &FreeSansBold12pt7b, &FreeSansBold9pt7b, 26);
       drawWrapped("home Wi-Fi or a phone hotspot", CX, 262, GREY, 330, &FreeSansBold9pt7b, nullptr, 22);
       break;
+    case OTA_IDLE:
+      drawWrapped("Tap Check to look for updates", CX, 246, GREY, 330, &FreeSansBold12pt7b, &FreeSansBold9pt7b, 28);
+      break;
     case OTA_UPTODATE:
       drawLine("Up to date", CX, 236, GREEN, 340, &FreeSansBold18pt7b);
       break;
@@ -1891,10 +1894,11 @@ static void otaInstall() {
   ESP.restart();
 }
 
+// Opens the page only: nothing connects until Check is tapped, so the Wi-Fi
+// can be changed first (e.g. to a phone hotspot when away from home).
 static void openUpdates() {
   otaState = otaSsid[0] ? OTA_IDLE : OTA_NO_WIFI;
   goScreen(SCR_OTA);
-  if (otaSsid[0]) otaCheck();
 }
 
 // ------------------------------- Actions -----------------------------------
