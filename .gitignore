@@ -4,3 +4,4 @@ build/
 *.map
 .vscode/
 TODO.md
+src/local/

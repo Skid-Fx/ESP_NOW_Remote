@@ -69,7 +69,7 @@
 #include "instagram_icon.h"
 
 // ============================ USER CONFIG ==================================
-static const char *FW_VERSION = "1.0.4";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
+static const char *FW_VERSION = "1.0.5";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
 // SkidFx firmware updater identity (protocol 1, same as RevLink). The C model
 // with built-in battery gets its own hardware id when its build exists.
 static const char *PRODUCT_NAME = "Remote";
@@ -987,6 +987,7 @@ static void drawMenu() {
 }
 
 // ------------------------------ About screen -------------------------------
+static bool notYet = false;   // "NOT YET" popup while BOOT is held on About
 static void drawAbout() {
   gfx->fillScreen(BLACK);
   drawLine("SkidFx", CX, 62, WHITE, 300, &FreeSansBold18pt7b);
@@ -1015,6 +1016,11 @@ static void drawAbout() {
   snprintf(t, sizeof(t), "MAC %s  ch %u", myMac, espChannel);
   drawLine(t, CX, 360, GREY, 300, &FreeSansBold9pt7b);
   button({158, 380, 150, 44}, "Back", PANEL_C, GREY, WHITE, pressedButton == 0);
+  if (notYet) {   // BOOT held on About (module)
+    gfx->fillRoundRect(CX - 120, CY - 45, 240, 90, 24, PANEL_C);
+    gfx->drawRoundRect(CX - 120, CY - 45, 240, 90, 24, AMBER);
+    drawLine("NOT YET", CX, CY, AMBER, 220, &FreeSansBold18pt7b);
+  }
   presentFrame();
 }
 
@@ -2088,6 +2094,7 @@ static constexpr uint32_t TOUCH_POLL_MS = 20;
 static constexpr uint32_t SWIPE_POLL_MS = 10;   // read faster while a swipe may be under way
 static constexpr uint32_t RELEASE_DEBOUNCE_MS = 80;
 static constexpr uint32_t HOLD_MS = 700;
+static constexpr uint32_t ABOUT_HOLD_MS = 2000;   // About: a longer hold (module)
 
 // Circling a finger around the screen: clockwise = brighter.
 static constexpr float BRI_STEP_DEG = 36.0f;    // ~1 turn covers WLED's 10 steps
@@ -2511,6 +2518,15 @@ static void pollTouch() {
   }
 }
 
+// Optional local module, not part of this repository.
+#if __has_include("src/local/module.h")
+#include "src/local/module.h"
+#else
+static bool moduleOpen() { return false; }
+static bool moduleRun() { return false; }
+static void moduleInfo() {}
+#endif
+
 static void pollBootButton() {
   static bool down = false, held = false, wakeOnly = false;
   static uint32_t downMs = 0;
@@ -2519,15 +2535,21 @@ static void pollBootButton() {
   if (pressed && !down && now - downMs > 40) {
     down = true; held = false; downMs = now;
     wakeOnly = wakeFromInput();
-  } else if (pressed && down && !held && now - downMs >= HOLD_MS) {
+  } else if (pressed && down && !held &&
+             now - downMs >= (screen == SCR_ABOUT && !screenLocked ? ABOUT_HOLD_MS : HOLD_MS)) {
     held = true;                              // hold: Settings, or back to main (also right after waking)
     lastInputMs = now;
+    if (screen == SCR_ABOUT && !screenLocked) {   // hold on About: module, or "NOT YET" until let go
+      if (!moduleOpen()) { notYet = true; uiDirty = true; }
+      return;
+    }
     if (screenLocked) { unlockScreen(); setPowerState(PS_ACTIVE); }
     goScreen(screen == SCR_MAIN ? SCR_MENU : SCR_MAIN);
   } else if (!pressed && down && now - downMs > 40) {
     down = false;
     lastInputMs = now;
-    if (!held && !wakeOnly && !screenLocked) {   // tap (ignored while locked)
+    if (notYet) { notYet = false; uiDirty = true; }
+    if (!held && !wakeOnly && !screenLocked && now - downMs < HOLD_MS) {   // tap (ignored while locked; a short-of-2 s About hold does nothing)
       if (screen == SCR_MAIN) nextPage();
       else if (screen == SCR_MENU) goScreen(SCR_MAIN);
       else goScreen(SCR_MENU);
@@ -2779,6 +2801,7 @@ void setup() {
   Wire.setClock(400000);
   quietIdleChips();
   Serial.printf("touch %d, pmu %d, imu %d\n", touchReady, pmuReady, imuReady);
+  moduleInfo();
 
   loadSettings();
   WiFi.mode(WIFI_STA);
@@ -2817,6 +2840,7 @@ void setup() {
 }
 
 void loop() {
+  if (moduleRun()) return;   // module
   pollTx();
   pollTouch();
   pollBootButton();
