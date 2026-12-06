@@ -7,7 +7,7 @@ tap, from right beside the car.
 
 - **Your effects on the screen:** buttons show your effect names and colours,
   eight to a page
-- **Sync:** one tap in the menu pairs the remote with your SkidFx controller
+- **Sync:** one tap in the menu pairs the remote with your SkidFx Controller
   and loads your effects
 - **Ready out of the box:** effects 1–7 and lights on/off work before you sync
 - **Lights on/off:** hold the middle of the screen, or press the side button
@@ -16,16 +16,16 @@ tap, from right beside the car.
   lights show when they power on; it is marked with a star
 - **Screen lock:** swipe down from the top to pull the blind over the screen,
   swipe up to raise it
-- **PIN support:** if your controller is protected by a PIN, the remote asks for it
+- **PIN support:** if your SkidFx Controller is protected by a PIN, the remote asks for it
 - **Works anywhere:** keeps working at home, at the track or on your phone's hotspot
 - **Long battery life:** dims, turns the screen off and sleeps when not in use;
   pick it up to wake it
 
 ## Getting started
 
-1. Turn your SkidFx controller on.
+1. Turn your SkidFx Controller on.
 2. On the remote, hold the side button (BOOT) to open the menu.
-3. Choose your controller's Wi-Fi network and tap **Sync**.
+3. Choose your SkidFx Controller's Wi-Fi network and tap **Sync**.
 4. Your effects appear on the buttons. Tap one to play it.
 
 ## Updating the remote

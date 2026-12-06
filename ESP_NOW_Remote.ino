@@ -1426,7 +1426,7 @@ static bool runSync() {
     syncProgress(55);
 
     if (code != 200) {
-      snprintf(err, sizeof(err), "No WLED controller found on %s", wifiSsid);
+      snprintf(err, sizeof(err), "No SkidFx Controller found on %s", wifiSsid);
     } else if (list.empty()) {
       snprintf(err, sizeof(err), "The controller has no presets saved");
     } else {
@@ -1563,7 +1563,7 @@ static bool setBootPreset(int id) {
     int code = httpPost(host + "/json/cfg", "application/json", req);
     Serial.printf("BOOT: cfg HTTP %d\n", code);
     if (code == 401) { snprintf(err, sizeof(err), "Controller settings are PIN locked"); pinNeeded = true; }
-    else if (code != 200) snprintf(err, sizeof(err), "No WLED controller found on %s", wifiSsid);
+    else if (code != 200) snprintf(err, sizeof(err), "No SkidFx Controller found on %s", wifiSsid);
     else {
       syncProgress(80);
       String cfg;   // read it back to be sure it stuck
@@ -2336,7 +2336,7 @@ void setup() {
   const bool fromSleep = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0;
   Serial.begin(115200);
   if (!fromSleep) delay(300);
-  Serial.printf("\n=== SkidFx WLED Remote v%s (%s) ===\n", FW_VERSION, fromSleep ? "wake" : "power on");
+  Serial.printf("\n=== SkidFx ESPNOW Remote v%s (%s) ===\n", FW_VERSION, fromSleep ? "wake" : "power on");
   pinMode(BOOT_BTN, INPUT_PULLUP);
   setCpuFrequencyMhz(CPU_ACTIVE_MHZ);
 
