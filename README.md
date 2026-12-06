@@ -12,8 +12,8 @@ tap, from right beside the car.
 - **Ready out of the box:** effects 1–7 and lights on/off work before you sync
 - **Lights on/off:** hold the middle of the screen, or press the side button
 - **Brightness:** draw a circle around the screen, clockwise for brighter
-- **Start-up effect:** hold an effect for 5 seconds to make it the one your
-  lights show when they power on; it is marked with a star
+- **Start-up effect:** hold a preset for 5 seconds to make it the controller's
+  boot preset; it is marked with a star.
 - **Screen lock:** swipe down from the top to pull the blind over the screen,
   swipe up to raise it
 - **PIN support:** if your SkidFx Controller is protected by a PIN, the remote asks for it
