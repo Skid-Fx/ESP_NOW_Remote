@@ -48,7 +48,28 @@ Libraries:
 |---|---|
 | `SKIDFX_INFO` | Replies with product, hardware and firmware version (JSON) |
 | `SKIDFX_UPDATE` | Shows the "Updating firmware" screen for the SkidFx updater |
+| `u` | Opens the Check for updates page |
+| `U` | Installs the update found by the last check |
 | `h` | Lists the test commands |
+
+## Publishing an OTA update
+
+Remotes use **Check for updates** to read the latest release of this
+repository and install it if its version is higher than their own.
+
+1. Raise `FW_VERSION` in `ESP_NOW_Remote.ino` (`MAJOR.MINOR.PATCH`).
+2. Build. The app image is `build/ESP_NOW_Remote.ino.bin`.
+3. Create a GitHub release with tag `vX.Y.Z` (matching `FW_VERSION`), marked as
+   the latest release, with these assets:
+   - `ESP_NOW_Remote-A175.bin`: the app image. The name must be exactly
+     `ESP_NOW_Remote-<hardware>.bin` (`A175` = `PRODUCT_HARDWARE`), or remotes
+     won't find it.
+   - `ESP_NOW_Remote-A175.merged.bin`: full flash image for USB installs at `0x0`.
+
+The download uses HTTPS checked against the built-in root certificates, and the
+file is checked against the SHA-256 that GitHub publishes for the asset before
+the new firmware is allowed to boot. The previous firmware stays in the other
+app slot, so an interrupted update is harmless.
 
 ## Third-party code
 

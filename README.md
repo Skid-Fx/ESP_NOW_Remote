@@ -17,6 +17,10 @@ tap, from right beside the car.
 - **Screen lock:** swipe down from the top to pull the blind over the screen,
   swipe up to raise it
 - **PIN support:** if your SkidFx Controller is protected by a PIN, the remote asks for it
+- **OTA firmware updates:** get new features wirelessly over your home Wi-Fi or
+  your phone's hotspot, straight from the menu; no computer needed
+- **Up to 10 remotes per controller:** if all 10 slots are taken, Sync lets you
+  choose which remote to replace
 - **Works anywhere:** keeps working at home, at the track or on your phone's hotspot
 - **Long battery life:** dims, turns the screen off and sleeps when not in use;
   tap the screen or press a button to wake it
@@ -28,10 +32,21 @@ tap, from right beside the car.
 3. Choose your SkidFx Controller's Wi-Fi network and tap **Sync**.
 4. Your effects appear on the buttons. Tap one to play it.
 
-## Updating the remote
+## Updating the remote (OTA)
 
-Firmware files are on the [Releases](https://github.com/Skid-Fx/ESP_NOW_Remote/releases)
-page. See [BUILDING.md](BUILDING.md) for how to install them.
+1. Hold the side button (BOOT) to open the menu, scroll down and tap
+   **Check for updates**.
+2. The first time, tap **Wi-Fi** and choose a network with internet: your home
+   Wi-Fi or your phone's hotspot. The remote remembers it.
+3. Tap **Check**. If a new version is available, tap **Update**, or
+   **Not now** to leave it for later.
+4. The remote downloads the update, checks it and restarts. Keep it charged
+   (at least 30%) or plugged in while it updates.
+
+If an update is interrupted, the remote simply keeps its current version, so
+you can try again. Every version is listed on the
+[Releases](https://github.com/Skid-Fx/ESP_NOW_Remote/releases) page; to install
+one over USB instead, see [BUILDING.md](BUILDING.md).
 
 ## For makers
 
