@@ -69,7 +69,7 @@
 #include "instagram_icon.h"
 
 // ============================ USER CONFIG ==================================
-static const char *FW_VERSION = "1.0.2";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
+static const char *FW_VERSION = "1.0.4";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
 // SkidFx firmware updater identity (protocol 1, same as RevLink). The C model
 // with built-in battery gets its own hardware id when its build exists.
 static const char *PRODUCT_NAME = "Remote";
@@ -1018,6 +1018,18 @@ static void drawAbout() {
   presentFrame();
 }
 
+// Remotes paired on a full controller (Sync fills it; see "pick a slot").
+static std::vector<String> slotMacs;   // the controller's remotes, as read by Sync
+static int slotPick = -1;             // slot tapped, waiting for confirm
+
+// "84c7bb61cf78" -> "84:C7:BB:61:CF:78"
+static void fmtMac(const String &m, char *out, size_t n) {
+  if (m.length() != 12) { strlcpy(out, m.c_str(), n); return; }
+  snprintf(out, n, "%c%c:%c%c:%c%c:%c%c:%c%c:%c%c",
+           m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
+  for (char *c = out; *c; ++c) *c = toupper((unsigned char)*c);
+}
+
 // ----------------------------- Confirm screen ------------------------------
 // Buttons sit near the TOP, far from the menu's bottom Factory reset button,
 // so a double tap cannot confirm by accident.
@@ -1031,6 +1043,19 @@ static String presetLabel(int id) {
 
 static void drawConfirm() {
   gfx->fillScreen(BLACK);
+  if (confirmWhat == CONFIRM_SLOT && slotPick >= 0 && slotPick < (int)slotMacs.size()) {
+    char t[40], mac[24];
+    snprintf(t, sizeof(t), "Replace remote %d?", slotPick + 1);
+    drawLine(t, CX, 215, AMBER, 340, &FreeSansBold18pt7b);
+    fmtMac(slotMacs[slotPick], mac, sizeof(mac));
+    drawLine(mac, CX, 262, WHITE, 330, &FreeSansBold12pt7b);
+    drawWrapped("That remote will stop working with this controller", CX, 310, GREY, 330,
+                &FreeSansBold9pt7b, nullptr, 22);
+    button(CONF_NO, "Cancel", PANEL_C, GREY, WHITE, pressedButton == 0);
+    button(CONF_YES, "Replace", rgb(70, 45, 10), AMBER, WHITE, pressedButton == 1);
+    presentFrame();
+    return;
+  }
   if (confirmWhat == CONFIRM_BOOT) {
     drawLine("Start-up effect?", CX, 215, ACCENT, 340, &FreeSansBold18pt7b);
     const String t = presetLabel(bootPickId) + " will play when the controller powers on";
@@ -1396,7 +1421,6 @@ static String nwLinkJson(const std::vector<String> &linked, bool addMe) {
 // the next time someone saves it), so when all 10 are taken Sync asks which
 // one this remote replaces, or cancel.
 static constexpr int MAX_LINKED_REMOTES = 10;
-static std::vector<String> slotMacs;   // the controller's remotes, as read by Sync
 static int replaceSlot = -1;           // chosen slot for the next Sync, -1 none
 static ScrollList slotList = {100, 382, 73, 320, 56, 64, 0, 0};
 static const Rect SLOT_CANCEL = {CX - 70, 392, 140, 50};
@@ -1410,15 +1434,9 @@ static void drawSlots() {
     const Rect r = slotList.item(i);
     const bool pr = pressedButton == i;
     pill(r, pr ? WHITE : PANEL_C, GREY);
-    const String &m = slotMacs[i];
-    char line[40];
-    if (m.length() == 12) {
-      snprintf(line, sizeof(line), "%d   %c%c:%c%c:%c%c:%c%c:%c%c:%c%c", i + 1,
-               m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
-      for (char *c = line; *c; ++c) *c = toupper((unsigned char)*c);
-    } else {
-      snprintf(line, sizeof(line), "%d   %s", i + 1, m.c_str());
-    }
+    char mac[24], line[40];
+    fmtMac(slotMacs[i], mac, sizeof(mac));
+    snprintf(line, sizeof(line), "%d   %s", i + 1, mac);
     drawLine(line, CX, r.y + r.h / 2, pr ? BLACK : WHITE, r.w - 24, &FreeSansBold9pt7b);
   }
   finishList(slotList);
@@ -2200,7 +2218,7 @@ static void activate(int b) {
       break;
     case SCR_SLOTS:
       if (b == SLOT_CANCEL_ID) { replaceSlot = -1; setStatus("Sync cancelled"); goScreen(SCR_MENU); }
-      else if (b >= 0 && b < (int)slotMacs.size()) { replaceSlot = b; runSync(); }
+      else if (b >= 0 && b < (int)slotMacs.size()) { slotPick = b; confirmWhat = CONFIRM_SLOT; goScreen(SCR_CONFIRM); }
       break;
     case SCR_OTA:
       if (b == 0) { netsForOta = true; goScreen(SCR_NETS); scanNets(); }
@@ -2208,6 +2226,11 @@ static void activate(int b) {
       else if (b == 2) { if (otaState == OTA_AVAILABLE) otaInstall(); else otaCheck(); }
       break;
     case SCR_CONFIRM:
+      if (confirmWhat == CONFIRM_SLOT) {
+        if (b == 1) { replaceSlot = slotPick; runSync(); }
+        else goScreen(SCR_SLOTS);                 // back to the list
+        break;
+      }
       if (confirmWhat == CONFIRM_BOOT) {
         if (b == 1) setBootPreset(bootPickId); else goScreen(SCR_MAIN);
         break;
