@@ -19,7 +19,7 @@ tap, from right beside the car.
 - **PIN support:** if your SkidFx Controller is protected by a PIN, the remote asks for it
 - **Works anywhere:** keeps working at home, at the track or on your phone's hotspot
 - **Long battery life:** dims, turns the screen off and sleeps when not in use;
-  pick it up to wake it
+  tap the screen or press a button to wake it
 
 ## Getting started
 
