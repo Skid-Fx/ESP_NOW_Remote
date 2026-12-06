@@ -69,7 +69,7 @@
 #include "instagram_icon.h"
 
 // ============================ USER CONFIG ==================================
-static const char *FW_VERSION = "1.0.3";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
+static const char *FW_VERSION = "1.0.2";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
 // SkidFx firmware updater identity (protocol 1, same as RevLink). The C model
 // with built-in battery gets its own hardware id when its build exists.
 static const char *PRODUCT_NAME = "Remote";
