@@ -69,7 +69,7 @@
 #include "instagram_icon.h"
 
 // ============================ USER CONFIG ==================================
-static const char *FW_VERSION = "1.0.2";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
+static const char *FW_VERSION = "1.0.3";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
 // SkidFx firmware updater identity (protocol 1, same as RevLink). The C model
 // with built-in battery gets its own hardware id when its build exists.
 static const char *PRODUCT_NAME = "Remote";
@@ -1376,8 +1376,8 @@ static void parseLinked(const String &cfg, std::vector<String> &linked) {
   }
 }
 
-// "nw":{...} with ESP-NOW on and the linked list, this remote included.
-static String nwLinkJson(const std::vector<String> &linked) {
+// "nw":{...} with ESP-NOW on and the linked list, this remote added if addMe.
+static String nwLinkJson(const std::vector<String> &linked, bool addMe) {
   String s = "\"nw\":{\"espnow\":true,\"linked_remote\":[";
   bool first = true, mine = false;
   for (auto &m : linked) {
@@ -1387,8 +1387,50 @@ static String nwLinkJson(const std::vector<String> &linked) {
     s += "\"" + m + "\"";
     first = false;
   }
-  if (!mine) { if (!first) s += ","; s += "\"" + String(myMac) + "\""; }
+  if (!mine && addMe) { if (!first) s += ","; s += "\"" + String(myMac) + "\""; }
   return s + "]}";
+}
+
+// ------------------------- Full controller: pick a slot ----------------------
+// The controller's own settings page keeps 10 remotes (more would be dropped
+// the next time someone saves it), so when all 10 are taken Sync asks which
+// one this remote replaces, or cancel.
+static constexpr int MAX_LINKED_REMOTES = 10;
+static std::vector<String> slotMacs;   // the controller's remotes, as read by Sync
+static int replaceSlot = -1;           // chosen slot for the next Sync, -1 none
+static ScrollList slotList = {100, 382, 73, 320, 56, 64, 0, 0};
+static const Rect SLOT_CANCEL = {CX - 70, 392, 140, 50};
+static constexpr int SLOT_CANCEL_ID = 1000;
+
+static void drawSlots() {
+  gfx->fillScreen(BLACK);
+  slotList.count = slotMacs.size();
+  for (int i = 0; i < (int)slotMacs.size(); ++i) {
+    if (!slotList.visible(i)) continue;
+    const Rect r = slotList.item(i);
+    const bool pr = pressedButton == i;
+    pill(r, pr ? WHITE : PANEL_C, GREY);
+    const String &m = slotMacs[i];
+    char line[40];
+    if (m.length() == 12) {
+      snprintf(line, sizeof(line), "%d   %c%c:%c%c:%c%c:%c%c:%c%c:%c%c", i + 1,
+               m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
+      for (char *c = line; *c; ++c) *c = toupper((unsigned char)*c);
+    } else {
+      snprintf(line, sizeof(line), "%d   %s", i + 1, m.c_str());
+    }
+    drawLine(line, CX, r.y + r.h / 2, pr ? BLACK : WHITE, r.w - 24, &FreeSansBold9pt7b);
+  }
+  finishList(slotList);
+  drawLine("Controller is full", CX, 48, ACCENT, 320, &FreeSansBold12pt7b);
+  drawLine("Tap a remote to replace", CX, 78, GREY, 320, &FreeSansBold9pt7b);
+  button(SLOT_CANCEL, "Cancel", PANEL_C, GREY, WHITE, pressedButton == SLOT_CANCEL_ID);
+  presentFrame();
+}
+
+static int slotHit(int x, int y) {
+  if (SLOT_CANCEL.hit(x, y)) return SLOT_CANCEL_ID;
+  return slotList.hit(x, y);
 }
 
 static bool runSync() {
@@ -1411,7 +1453,7 @@ static bool runSync() {
     delay(100);
   }
 
-  bool ok = false, pinNeeded = false;
+  bool ok = false, pinNeeded = false, slotsNeeded = false;
   char err[64] = "";
   std::vector<PresetEntry> list;
   char newName[33] = "";
@@ -1482,8 +1524,17 @@ static bool runSync() {
           bool mine = false;
           for (auto &m : linked) if (m.equalsIgnoreCase(myMac)) mine = true;
           Serial.printf("SYNC: espnow=%d linked=%u mine=%d\n", espnowOn, (unsigned)linked.size(), mine);
-          if (!mine || !espnowOn) {
-            const String req = "{" + nwLinkJson(linked) + "}";
+          if (!mine && (int)linked.size() >= MAX_LINKED_REMOTES) {
+            if (replaceSlot >= 0 && replaceSlot < (int)linked.size()) {
+              Serial.printf("SYNC: replacing remote %d (%s)\n", replaceSlot + 1, linked[replaceSlot].c_str());
+              linked[replaceSlot] = myMac;
+            } else {
+              slotsNeeded = true;           // ask which one to replace
+              slotMacs = linked;
+            }
+          }
+          if (!slotsNeeded && (!mine || !espnowOn)) {
+            const String req = "{" + nwLinkJson(linked, true) + "}";
             code = httpPost(host + "/json/cfg", "application/json", req);
             Serial.printf("SYNC: link HTTP %d: %s\n", code, req.c_str());
             linkOk = code == 200;
@@ -1491,7 +1542,10 @@ static bool runSync() {
           }
         }
         syncProgress(90);
-        if (!linkOk) {
+        if (slotsNeeded) {
+          snprintf(err, sizeof(err), "All remote slots are in use");
+          presets = old;
+        } else if (!linkOk) {
           snprintf(err, sizeof(err), "Presets saved, but pairing failed");
           presets = old;
         } else {
@@ -1522,7 +1576,11 @@ static bool runSync() {
   } else {
     Serial.printf("SYNC FAILED: %s\n", err);
     loadSettings();
-    if (pinNeeded) {
+    if (slotsNeeded) {
+      slotList.scroll = 0;
+      lockTouchUntilLift();
+      goScreen(SCR_SLOTS);
+    } else if (pinNeeded) {
       const bool wrong = ctrlPin[0] != 0;
       if (wrong) pinTriedMs = millis();
       openPinPad(PIN_FOR_SYNC, wrong);
@@ -1532,6 +1590,7 @@ static bool runSync() {
       goScreen(SCR_MENU);
     }
   }
+  replaceSlot = -1;
   setCpuFrequencyMhz(CPU_ACTIVE_MHZ);
   lastInputMs = millis();
   return ok;
@@ -1575,7 +1634,10 @@ static bool setBootPreset(int id) {
     if (httpGet(host + "/json/cfg", cur) == 200) parseLinked(cur, linked);
     Serial.printf("BOOT: %u linked remote(s) kept\n", (unsigned)linked.size());
     syncProgress(65);
-    String req = "{" + nwLinkJson(linked) + ",\"def\":{\"ps\":" + String(id) + ",\"on\":true}";
+    bool mine = false;
+    for (auto &m : linked) if (m.equalsIgnoreCase(myMac)) mine = true;
+    String req = "{" + nwLinkJson(linked, mine || (int)linked.size() < MAX_LINKED_REMOTES) +
+                 ",\"def\":{\"ps\":" + String(id) + ",\"on\":true}";
     if (ctrlPin[0]) req += ",\"pin\":\"" + String(ctrlPin) + "\"";
     req += "}";
     int code = httpPost(host + "/json/cfg", "application/json", req);
@@ -2024,6 +2086,7 @@ static int dragStartScroll = 0;
 static ScrollList *activeList() {
   if (screen == SCR_MENU) return &menuList;
   if (screen == SCR_NETS && !nets.empty()) return &netList;
+  if (screen == SCR_SLOTS && !slotMacs.empty()) return &slotList;
   return nullptr;
 }
 
@@ -2097,6 +2160,8 @@ static int hitTestScreen(int x, int y) {
       return Rect{158, 380, 150, 44}.hit(x, y) ? 0 : -1;
     case SCR_OTA:
       return otaHit(x, y);
+    case SCR_SLOTS:
+      return slotHit(x, y);
     case SCR_CONFIRM:
       return CONF_NO.hit(x, y) ? 0 : (CONF_YES.hit(x, y) ? 1 : -1);
     case SCR_NETS:
@@ -2132,6 +2197,10 @@ static void activate(int b) {
       break;
     case SCR_ABOUT:
       goScreen(SCR_MENU);
+      break;
+    case SCR_SLOTS:
+      if (b == SLOT_CANCEL_ID) { replaceSlot = -1; setStatus("Sync cancelled"); goScreen(SCR_MENU); }
+      else if (b >= 0 && b < (int)slotMacs.size()) { replaceSlot = b; runSync(); }
       break;
     case SCR_OTA:
       if (b == 0) { netsForOta = true; goScreen(SCR_NETS); scanNets(); }
@@ -2766,6 +2835,7 @@ void loop() {
       case SCR_POWEROFF: drawPowerOff(); break;
       case SCR_UPDATE: drawUpdating(); break;
       case SCR_OTA: drawOta(); break;
+      case SCR_SLOTS: drawSlots(); break;
     }
   }
 
