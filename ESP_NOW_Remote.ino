@@ -68,8 +68,18 @@
 #include "instagram_qr.h"
 #include "instagram_icon.h"
 
+// USB log stays silent until the computer sends a line (any command, or just
+// Enter): with nothing sent, an attached computer can't slow the remote down.
+static bool logOn = false;
+class QuietLog : public Print {
+ public:
+  size_t write(uint8_t c) override { return logOn ? Serial.write(c) : 1; }
+  size_t write(const uint8_t *b, size_t n) override { return logOn ? Serial.write(b, n) : n; }
+};
+static QuietLog Log;
+
 // ============================ USER CONFIG ==================================
-static const char *FW_VERSION = "1.0.6";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
+static const char *FW_VERSION = "1.0.7";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
 // SkidFx firmware updater identity (protocol 1, same as RevLink). The C model
 // with built-in battery gets its own hardware id when its build exists.
 static const char *PRODUCT_NAME = "Remote";
@@ -601,7 +611,7 @@ static void radioUp() {
   if (radioOn) return;
   esp_wifi_start();
   setChannel();
-  if (esp_now_init() != ESP_OK) { Serial.println("ESP-NOW init failed"); return; }
+  if (esp_now_init() != ESP_OK) { Log.println("ESP-NOW init failed"); return; }
   esp_now_peer_info_t peer = {};
   memcpy(peer.peer_addr, BROADCAST, 6);
   peer.channel = 0;
@@ -675,7 +685,7 @@ static void sendCode(uint8_t code, bool isOn, bool important) {
   txIdx = 0;
   txStartMs = millis();
   pollTx();                     // first burst right away
-  Serial.printf("TX code %u seq %lu ch %u x%u bursts%s\n", code, (unsigned long)txSeq, espChannel,
+  Log.printf("TX code %u seq %lu ch %u x%u bursts%s\n", code, (unsigned long)txSeq, espChannel,
                 (unsigned)(txLeft + 1), SWEEP_ALL_CHANNELS ? " +sweep" : "");
 }
 
@@ -828,7 +838,7 @@ static void lockScreen() {
   pressedTile = -1;
   bootHold = 0;
   uiDirty = true;
-  Serial.println("Screen locked");
+  Log.println("Screen locked");
 }
 
 static void unlockScreen() {
@@ -837,7 +847,7 @@ static void unlockScreen() {
   blindAnim = false;
   blindY = 0;
   uiDirty = true;
-  Serial.println("Screen unlocked");
+  Log.println("Screen unlocked");
 }
 
 // Five-point outline star (2 px lines), centred on (cx, cy).
@@ -1365,7 +1375,7 @@ static constexpr int HTTP_TRIES = 4;
 static int httpGet(const String &url, String &body) {
   int code = -1;
   for (int t = 0; t < HTTP_TRIES; ++t) {
-    if (t) { Serial.printf("HTTP retry %d (%d) %s\n", t, code, url.c_str()); delay(600); }
+    if (t) { Log.printf("HTTP retry %d (%d) %s\n", t, code, url.c_str()); delay(600); }
     if (!waitLink(8000)) continue;
     HTTPClient http;
     http.setTimeout(5000);
@@ -1381,7 +1391,7 @@ static int httpGet(const String &url, String &body) {
 static int httpPost(const String &url, const String &type, const String &body) {
   int code = -1;   // every POST here is safe to repeat
   for (int t = 0; t < HTTP_TRIES; ++t) {
-    if (t) { Serial.printf("HTTP retry %d (%d) %s\n", t, code, url.c_str()); delay(600); }
+    if (t) { Log.printf("HTTP retry %d (%d) %s\n", t, code, url.c_str()); delay(600); }
     if (!waitLink(8000)) continue;
     HTTPClient http;
     http.setTimeout(5000);
@@ -1487,7 +1497,7 @@ static int slotHit(int x, int y) {
 static bool runSync() {
   if (!wifiSsid[0]) { setStatus("Choose Wi-Fi first"); return false; }
   progTitle = "Syncing"; progDone = "Synced"; progFail = "Sync failed";
-  Serial.printf("SYNC: joining \"%s\"\n", wifiSsid);
+  Log.printf("SYNC: joining \"%s\"\n", wifiSsid);
   syncProgress(0);
   radioDown();
   setCpuFrequencyMhz(160);
@@ -1516,7 +1526,7 @@ static bool runSync() {
   } else {
     const String host = "http://" + WiFi.gatewayIP().toString();
     newChannel = WiFi.channel();
-    Serial.printf("SYNC: connected, WLED at %s, channel %u\n", host.c_str(), newChannel);
+    Log.printf("SYNC: connected, WLED at %s, channel %u\n", host.c_str(), newChannel);
     syncProgress(40);
 
     String body;
@@ -1533,7 +1543,7 @@ static bool runSync() {
     body = String();
     std::sort(list.begin(), list.end(), [](const PresetEntry &a, const PresetEntry &b) { return a.id < b.id; });
     if ((int)list.size() > MAX_PRESETS) list.resize(MAX_PRESETS);
-    Serial.printf("SYNC: \"%s\", presets HTTP %d, %u presets\n", newName, code, (unsigned)list.size());
+    Log.printf("SYNC: \"%s\", presets HTTP %d, %u presets\n", newName, code, (unsigned)list.size());
     syncProgress(55);
 
     if (code != 200) {
@@ -1551,7 +1561,7 @@ static bool runSync() {
                           "Content-Type: application/json\r\n\r\n" +
                           buildRemoteJson() + "\r\n--" + boundary + "--\r\n";
       code = httpPost(host + "/upload", "multipart/form-data; boundary=" + boundary, form);
-      Serial.printf("SYNC: upload HTTP %d\n", code);
+      Log.printf("SYNC: upload HTTP %d\n", code);
       syncProgress(75);
       if (code == 401) {
         snprintf(err, sizeof(err), "Controller settings are PIN locked");
@@ -1571,13 +1581,13 @@ static bool runSync() {
           const int d = cfg.indexOf("\"def\":{");
           const int ps = d >= 0 ? cfg.indexOf("\"ps\":", d) : -1;
           if (ps >= 0) newBoot = cfg.substring(ps + 5).toInt();
-          Serial.printf("SYNC: start-up preset %d\n", newBoot);
+          Log.printf("SYNC: start-up preset %d\n", newBoot);
           bool mine = false;
           for (auto &m : linked) if (m.equalsIgnoreCase(myMac)) mine = true;
-          Serial.printf("SYNC: espnow=%d linked=%u mine=%d\n", espnowOn, (unsigned)linked.size(), mine);
+          Log.printf("SYNC: espnow=%d linked=%u mine=%d\n", espnowOn, (unsigned)linked.size(), mine);
           if (!mine && (int)linked.size() >= MAX_LINKED_REMOTES) {
             if (replaceSlot >= 0 && replaceSlot < (int)linked.size()) {
-              Serial.printf("SYNC: replacing remote %d (%s)\n", replaceSlot + 1, linked[replaceSlot].c_str());
+              Log.printf("SYNC: replacing remote %d (%s)\n", replaceSlot + 1, linked[replaceSlot].c_str());
               linked[replaceSlot] = myMac;
             } else {
               slotsNeeded = true;           // ask which one to replace
@@ -1587,7 +1597,7 @@ static bool runSync() {
           if (!slotsNeeded && (!mine || !espnowOn)) {
             const String req = "{" + nwLinkJson(linked, true) + "}";
             code = httpPost(host + "/json/cfg", "application/json", req);
-            Serial.printf("SYNC: link HTTP %d: %s\n", code, req.c_str());
+            Log.printf("SYNC: link HTTP %d: %s\n", code, req.c_str());
             linkOk = code == 200;
             needReboot = !espnowOn;
           }
@@ -1625,7 +1635,7 @@ static bool runSync() {
     delay(900);
     goScreen(SCR_MAIN);
   } else {
-    Serial.printf("SYNC FAILED: %s\n", err);
+    Log.printf("SYNC FAILED: %s\n", err);
     loadSettings();
     if (slotsNeeded) {
       slotList.scroll = 0;
@@ -1653,7 +1663,7 @@ static bool setBootPreset(int id) {
   if (!wifiSsid[0]) { setStatus("Choose Wi-Fi first"); goScreen(SCR_MAIN); return false; }
   progTitle = "Setting start-up"; progDone = "Start-up set"; progFail = "Not set";
   bool pinNeeded = false;
-  Serial.printf("BOOT: preset %d via \"%s\"\n", id, wifiSsid);
+  Log.printf("BOOT: preset %d via \"%s\"\n", id, wifiSsid);
   syncProgress(0);
   radioDown();
   setCpuFrequencyMhz(160);
@@ -1683,7 +1693,7 @@ static bool setBootPreset(int id) {
     String unlock = ctrlPin[0] ? "{\"pin\":\"" + String(ctrlPin) + "\"}" : "";
     if (unlock.length()) httpPost(host + "/json/state", "application/json", unlock);
     if (httpGet(host + "/json/cfg", cur) == 200) parseLinked(cur, linked);
-    Serial.printf("BOOT: %u linked remote(s) kept\n", (unsigned)linked.size());
+    Log.printf("BOOT: %u linked remote(s) kept\n", (unsigned)linked.size());
     syncProgress(65);
     bool mine = false;
     for (auto &m : linked) if (m.equalsIgnoreCase(myMac)) mine = true;
@@ -1692,7 +1702,7 @@ static bool setBootPreset(int id) {
     if (ctrlPin[0]) req += ",\"pin\":\"" + String(ctrlPin) + "\"";
     req += "}";
     int code = httpPost(host + "/json/cfg", "application/json", req);
-    Serial.printf("BOOT: cfg HTTP %d\n", code);
+    Log.printf("BOOT: cfg HTTP %d\n", code);
     if (code == 401) { snprintf(err, sizeof(err), "Controller settings are PIN locked"); pinNeeded = true; }
     else if (code != 200) snprintf(err, sizeof(err), "No SkidFx Controller found on %s", wifiSsid);
     else {
@@ -1702,7 +1712,7 @@ static bool setBootPreset(int id) {
         const int d = cfg.indexOf("\"def\":{");
         const int ps = d >= 0 ? cfg.indexOf("\"ps\":", d) : -1;
         ok = ps >= 0 && cfg.substring(ps + 5).toInt() == id;
-        Serial.printf("BOOT: read back %s\n", ok ? "OK" : "mismatch");
+        Log.printf("BOOT: read back %s\n", ok ? "OK" : "mismatch");
       }
       if (!ok) snprintf(err, sizeof(err), "Controller did not keep the setting");
     }
@@ -1718,7 +1728,7 @@ static bool setBootPreset(int id) {
     delay(900);
     setStatus("Start-up effect set", 3000);
   } else {
-    Serial.printf("BOOT FAILED: %s\n", err);
+    Log.printf("BOOT FAILED: %s\n", err);
     if (pinNeeded) {
       const bool wrong = ctrlPin[0] != 0;
       if (wrong) pinTriedMs = millis();
@@ -1864,7 +1874,7 @@ static bool otaJoin(int pctTo) {
     if (pct != lastPct) { syncProgress(pct); lastPct = pct; }
     delay(100);
   }
-  Serial.printf("OTA: Wi-Fi \"%s\" %s\n", otaSsid, WiFi.status() == WL_CONNECTED ? "joined" : "failed");
+  Log.printf("OTA: Wi-Fi \"%s\" %s\n", otaSsid, WiFi.status() == WL_CONNECTED ? "joined" : "failed");
   return WiFi.status() == WL_CONNECTED;
 }
 
@@ -1880,7 +1890,7 @@ static void otaLeave() {
 }
 
 static void otaFail(const char *msg) {
-  Serial.printf("OTA: %s\n", msg);
+  Log.printf("OTA: %s\n", msg);
   strlcpy(otaMsg, msg, sizeof(otaMsg));
   otaState = OTA_ERROR;
   otaLeave();
@@ -1910,7 +1920,7 @@ static void otaCheck() {
     if (code == 200) js = http.getString();
     http.end();
   }
-  Serial.printf("OTA: release check HTTP %d, %u bytes\n", code, (unsigned)js.length());
+  Log.printf("OTA: release check HTTP %d, %u bytes\n", code, (unsigned)js.length());
   syncProgress(85);
   if (code == 404) { otaFail("No updates published yet"); return; }
   if (code != 200 || !js.length()) { otaFail("Could not reach SkidFx updates. Check the internet."); return; }
@@ -1919,7 +1929,7 @@ static void otaCheck() {
   int v[3]; parseVer(tag.c_str(), v);
   snprintf(otaNewVer, sizeof(otaNewVer), "%d.%d.%d", v[0], v[1], v[2]);
   if (!verNewer(otaNewVer, FW_VERSION)) {
-    Serial.printf("OTA: latest %s, this %s: up to date\n", otaNewVer, FW_VERSION);
+    Log.printf("OTA: latest %s, this %s: up to date\n", otaNewVer, FW_VERSION);
     otaState = OTA_UPTODATE;
     otaLeave();
     return;
@@ -1932,7 +1942,7 @@ static void otaCheck() {
   const String dg = jsonStr(js, "digest", a);
   if (dg.startsWith("sha256:") && dg.length() == 71 && js.indexOf(want, a + 1) < 0) strlcpy(otaSha, dg.c_str() + 7, sizeof(otaSha));
   else otaSha[0] = 0;
-  Serial.printf("OTA: %s available, %d bytes, sha %s\n  %s\n", otaNewVer, otaSize, otaSha[0] ? otaSha : "-", otaUrl.c_str());
+  Log.printf("OTA: %s available, %d bytes, sha %s\n  %s\n", otaNewVer, otaSize, otaSha[0] ? otaSha : "-", otaUrl.c_str());
   if (!otaUrl.startsWith("https://")) { otaFail("Could not read the update"); return; }
   otaState = OTA_AVAILABLE;
   otaLeave();
@@ -1952,7 +1962,7 @@ static void otaInstall() {
   if (!http.begin(client, otaUrl)) { otaFail("Could not reach SkidFx updates"); return; }
   const int code = http.GET();
   int len = http.getSize();
-  Serial.printf("OTA: download HTTP %d, %d bytes\n", code, len);
+  Log.printf("OTA: download HTTP %d, %d bytes\n", code, len);
   if (code != 200) { http.end(); otaFail("Download failed. Try again."); return; }
   if (len <= 0) len = otaSize;
   if (len <= 0 || (otaSize > 0 && len != otaSize)) { http.end(); otaFail("Download failed. Try again."); return; }
@@ -1990,18 +2000,18 @@ static void otaInstall() {
   if (psa_hash_finish(&sha, digest, sizeof(digest), &dlen) != PSA_SUCCESS) psa_hash_abort(&sha);
   char hex[65];
   for (int i = 0; i < 32; ++i) snprintf(hex + i * 2, 3, "%02x", digest[i]);
-  Serial.printf("OTA: received %d of %d bytes, sha %s\n", done, len, hex);
+  Log.printf("OTA: received %d of %d bytes, sha %s\n", done, len, hex);
   if (!ok || done != len) { Update.abort(); otaFail("Download interrupted. Try again."); return; }
   if (otaSha[0] && strcasecmp(hex, otaSha) != 0) { Update.abort(); otaFail("Download was damaged. Try again."); return; }
   if (!Update.end(true)) {
-    Serial.printf("OTA: Update.end error %u\n", Update.getError());
+    Log.printf("OTA: Update.end error %u\n", Update.getError());
     otaFail("Update could not be installed");
     return;
   }
   syncProgress(100);
   drawLine("Restarting...", CX, 320, GREY, 300, &FreeSansBold12pt7b);
   presentFrame();
-  Serial.println("OTA: done, restarting");
+  Log.println("OTA: done, restarting");
   WiFi.disconnect(false, true);
   delay(1500);
   ESP.restart();
@@ -2025,7 +2035,7 @@ static void triggerPreset(int id) {
   sendCode(synced ? presetCode(id) : 15 + id, false, false);   // generic: preset N = WiZmote 16..22
   uiDirty = true;
   const PresetEntry *p = presetById(id);
-  Serial.printf("Preset %d %s\n", id, p ? p->name.c_str() : "");
+  Log.printf("Preset %d %s\n", id, p ? p->name.c_str() : "");
 }
 
 static void toggleLights() {
@@ -2057,17 +2067,20 @@ static void factoryReset() {
   ESP.restart();
 }
 
+static void moduleInfo();   // optional local module (defined further down)
 static void printInfo() {
-  Serial.printf("Remote MAC %s, channel %u, Wi-Fi \"%s\", %s\n", myMac, espChannel, wifiSsid,
+  Log.printf("SkidFx ESPNOW Remote v%s (%s)\n", FW_VERSION, PRODUCT_HARDWARE);
+  moduleInfo();
+  Log.printf("Remote MAC %s, channel %u, Wi-Fi \"%s\", %s\n", myMac, espChannel, wifiSsid,
                 synced ? "synced" : "generic");
-  Serial.printf("Battery %d%%, USB %d, charging %d, done %d\n", batteryPct, onUsb, charging, chargeDone);
-  for (auto &p : presets) Serial.printf("  preset %3d  %s\n", p.id, p.name.c_str());
+  Log.printf("Battery %d%%, USB %d, charging %d, done %d\n", batteryPct, onUsb, charging, chargeDone);
+  for (auto &p : presets) Log.printf("  preset %3d  %s\n", p.id, p.name.c_str());
 }
 
 // ----------------------------- Power states --------------------------------
 static void setPowerState(PowerState s) {
   if (s == pstate) return;
-  Serial.printf("Power state %d -> %d\n", pstate, s);
+  Log.printf("Power state %d -> %d\n", pstate, s);
   if (s == PS_ACTIVE) {
     setCpuFrequencyMhz(CPU_ACTIVE_MHZ);
     if (pstate == PS_OFF) { panel->displayOn(); invalidatePanel(); uiDirty = true; }
@@ -2088,8 +2101,8 @@ static void setPowerState(PowerState s) {
 }
 
 static void goDeepSleep() {
-  Serial.println("Deep sleep (BOOT to wake)");
-  Serial.flush();
+  Log.println("Deep sleep (BOOT to wake)");
+  if (logOn) Serial.flush();
   radioDown();
   panel->setBrightness(0);
   panel->displayOff();
@@ -2400,7 +2413,7 @@ static void pollTouch() {
         unlockSwipe = downY >= CY - 60;
         return;
       }
-      Serial.printf("Touch %d,%d (screen %d)\n", downX, downY, screen);
+      Log.printf("Touch %d,%d (screen %d)\n", downX, downY, screen);
       if (screen == SCR_MAIN) {
         lockCandidate = downY <= LOCK_START_MAX_Y;
         downTarget = hitTestMain(downX, downY);
@@ -2632,6 +2645,9 @@ static void pollPwrButton() {
 }
 
 // Serial is line based: each command ends with LF or CRLF.
+// Nothing is sent until a line arrives (hello: any line, even empty); "bye" makes
+// it silent again. Replies to the line that turned it on are sent as usual.
+//   bye           -> bye, then silent until the next line
 //   SKIDFX_INFO   -> SKIDFX_INFO {"protocol":1,"product":"Remote","hardware":"A175","firmware":"2.0.0"}
 //   SKIDFX_UPDATE -> SKIDFX_UPDATE OK, and the screen shows "Updating" for up to 30 s
 // Single-letter lines are bench/test commands (h lists them).
@@ -2639,8 +2655,13 @@ static uint32_t updateShownAt = 0;
 
 static void handleCommand(const char *cmd) {
   if (strcmp(cmd, "SKIDFX_INFO") == 0) {
-    Serial.printf("\nSKIDFX_INFO {\"protocol\":1,\"product\":\"%s\",\"hardware\":\"%s\",\"firmware\":\"%s\"}\n",
+    Log.printf("\nSKIDFX_INFO {\"protocol\":1,\"product\":\"%s\",\"hardware\":\"%s\",\"firmware\":\"%s\"}\n",
                   PRODUCT_NAME, PRODUCT_HARDWARE, FW_VERSION);
+    return;
+  }
+  if (strcmp(cmd, "bye") == 0) {   // computer stops reading: silent again until the next line
+    Log.println("bye");
+    logOn = false;
     return;
   }
   if (strcmp(cmd, "SKIDFX_UPDATE") == 0) {
@@ -2650,12 +2671,12 @@ static void handleCommand(const char *cmd) {
     updateShownAt = millis();
     goScreen(SCR_UPDATE);
     if (pstate == PS_ACTIVE) drawUpdating();   // show it before the programmer resets the chip
-    Serial.print("\nSKIDFX_UPDATE OK\n");
+    Log.print("\nSKIDFX_UPDATE OK\n");
     return;
   }
   if (!cmd[0] || cmd[1]) return;   // only single-letter test commands below
   const char c = cmd[0];
-  if (c == 'j') Serial.print(buildRemoteJson());
+  if (c == 'j') Log.print(buildRemoteJson());
   else if (c == 'i') printInfo();
   else if (c == 'p') toggleLights();
   else if (c == 's') runSync();
@@ -2667,13 +2688,13 @@ static void handleCommand(const char *cmd) {
     simBattery = !simBattery;
     readBattery();
     lastInputMs = millis();
-    Serial.printf("TEST: battery simulation %s\n", simBattery ? "ON (USB serial drops when it sleeps; BOOT wakes)" : "OFF");
+    Log.printf("TEST: battery simulation %s\n", simBattery ? "ON (USB serial drops when it sleeps; BOOT wakes)" : "OFF");
     setStatus(simBattery ? "Test: battery mode" : "Test: USB mode", 3000);
   }
   else if (c == 'l') { if (screenLocked) unlockScreen(); else lockScreen(); }
   else if (c == 'u') openUpdates();
-  else if (c == 'U') { if (otaState == OTA_AVAILABLE) otaInstall(); else Serial.println("OTA: no update waiting (run u first)"); }
-  else if (c == 'h') Serial.println("u=check updates  U=install update  l=lock  i=info  j=remote.json  p=lights  n=page  1-8=preset  s=sync  g/G=GPS wake/sleep  b=battery sim");
+  else if (c == 'U') { if (otaState == OTA_AVAILABLE) otaInstall(); else Log.println("OTA: no update waiting (run u first)"); }
+  else if (c == 'h') Log.println("u=check updates  U=install update  l=lock  i=info  j=remote.json  p=lights  n=page  1-8=preset  s=sync  g/G=GPS wake/sleep  b=battery sim  bye=stop logging");
 }
 
 static void pollSerial() {
@@ -2682,6 +2703,7 @@ static void pollSerial() {
   static bool overflow = false;
   while (Serial.available()) {
     const char c = Serial.read();
+    logOn = true;   // any line turns the log on (until "bye" or a restart; i = info)
     if (c == '\n') {
       if (!overflow) { line[used] = 0; handleCommand(line); }
       used = 0; overflow = false;
@@ -2703,7 +2725,7 @@ static void pollSerial() {
 // ALDO1 off, and the AXP2101 remembers that while it has power, so turn it
 // back on explicitly.
 static void trimPmuRails() {
-  if (!pmu.isEnableALDO1()) { pmu.enableALDO1(); delay(20); Serial.println("ALDO1 restored"); }
+  if (!pmu.isEnableALDO1()) { pmu.enableALDO1(); delay(20); Log.println("ALDO1 restored"); }
 }
 
 static bool i2cWrite8(uint8_t addr, uint8_t reg, uint8_t val) {
@@ -2757,7 +2779,7 @@ static void gpsToBackup() {
   if (!gpsPresent()) return;   // no GPS fitted, or already asleep
   // A memory chip at 0x50 usually also answers 0x52/0x53; the GPS does not.
   // Don't write GPS commands into something that isn't one.
-  if (i2cAck(0x52) || i2cAck(0x53)) { Serial.println("GPS: device at 0x50 is not the GPS, skipped"); return; }
+  if (i2cAck(0x52) || i2cAck(0x53)) { Log.println("GPS: device at 0x50 is not the GPS, skipped"); return; }
   Wire.setClock(100000);       // the module's I2C example runs at 100 kHz
   bool sent = false;
   for (int t = 0; t < 3 && gpsPresent(); ++t) {
@@ -2765,7 +2787,7 @@ static void gpsToBackup() {
     delay(300);
   }
   Wire.setClock(400000);
-  Serial.printf("GPS: backup command %s, module %s\n", sent ? "sent" : "NOT sent",
+  Log.printf("GPS: backup command %s, module %s\n", sent ? "sent" : "NOT sent",
                 gpsPresent() ? "still awake" : "asleep");
 }
 
@@ -2773,7 +2795,7 @@ static void gpsToBackup() {
 // reset line, TCA9554 P7 (GPS_RST, low = reset).
 static void gpsWake() {
   const int cfg = i2cRead8(EXPANDER_ADDR, 0x03), out = i2cRead8(EXPANDER_ADDR, 0x01);
-  if (cfg < 0 || out < 0) { Serial.println("GPS: IO expander not found"); return; }
+  if (cfg < 0 || out < 0) { Log.println("GPS: IO expander not found"); return; }
   i2cWrite8(EXPANDER_ADDR, 0x01, out & ~0x80);   // P7 low
   i2cWrite8(EXPANDER_ADDR, 0x03, cfg & ~0x80);   // P7 as output
   delay(50);
@@ -2782,7 +2804,7 @@ static void gpsWake() {
   i2cWrite8(EXPANDER_ADDR, 0x03, cfg | 0x80);    // back to input
   const uint32_t t0 = millis();
   while (!gpsPresent() && millis() - t0 < 3000) delay(50);
-  Serial.printf("GPS: %s\n", gpsPresent() ? "awake (read the meter now)" : "did not answer after reset");
+  Log.printf("GPS: %s\n", gpsPresent() ? "awake (read the meter now)" : "did not answer after reset");
 }
 
 // Chips this remote does not use.
@@ -2797,7 +2819,7 @@ static void quietIdleChips() {
   // GPS module (-G board only): put it in Backup (RTC) mode. It stays there
   // until the board loses power, so later boots find nothing at 0x50.
   gpsToBackup();
-  Serial.printf("RTC CLKOUT %s\n", c2 >= 0 ? "off" : "not found");
+  Log.printf("RTC CLKOUT %s\n", c2 >= 0 ? "off" : "not found");
 }
 
 // --------------------------------- Setup -----------------------------------
@@ -2807,20 +2829,20 @@ void setup() {
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);   // never wait on USB: a port left open but unread would stall each print
   if (!fromSleep) delay(300);
-  Serial.printf("\n=== SkidFx ESPNOW Remote v%s (%s) ===\n", FW_VERSION, fromSleep ? "wake" : "power on");
+  Log.printf("\n=== SkidFx ESPNOW Remote v%s (%s) ===\n", FW_VERSION, fromSleep ? "wake" : "power on");
   pinMode(BOOT_BTN, INPUT_PULLUP);
   setCpuFrequencyMhz(CPU_ACTIVE_MHZ);
 
   Wire.begin(I2C_SDA, I2C_SCL);
   Wire.setClock(400000);
-  if (!panel->begin()) { Serial.println("ERROR: CO5300 init failed"); return; }
+  if (!panel->begin()) { Log.println("ERROR: CO5300 init failed"); return; }
   panel->setBrightness(0);
   // The panel's memory holds random pixels at power-on. presentFrame() only
   // sends tiles that changed, so clear the panel to match the black shadow.
   panel->fillScreen(BLACK);
-  if (!gfx->begin()) { Serial.println("ERROR: PSRAM canvas failed (enable OPI PSRAM)"); return; }
+  if (!gfx->begin()) { Log.println("ERROR: PSRAM canvas failed (enable OPI PSRAM)"); return; }
   sentFrame = (uint16_t *)heap_caps_calloc(SCREEN * SCREEN, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  if (!sentFrame) { Serial.println("ERROR: PSRAM shadow failed"); return; }
+  if (!sentFrame) { Log.println("ERROR: PSRAM shadow failed"); return; }
   gfx->setTextWrap(false);
 
   // Splash.
@@ -2860,7 +2882,7 @@ void setup() {
   if (imuReady) imu.powerDown();               // motion sensor not used: keep it asleep
   Wire.setClock(400000);
   quietIdleChips();
-  Serial.printf("touch %d, pmu %d, imu %d\n", touchReady, pmuReady, imuReady);
+  Log.printf("touch %d, pmu %d, imu %d\n", touchReady, pmuReady, imuReady);
   moduleInfo();
 
   loadSettings();
@@ -2875,7 +2897,7 @@ void setup() {
     const int n = WiFi.scanNetworks();
     for (int i = 0; i < n; ++i)
       if (WiFi.SSID(i) == wifiSsid && WiFi.channel(i) != espChannel) {
-        Serial.printf("Channel moved %u -> %ld\n", espChannel, (long)WiFi.channel(i));
+        Log.printf("Channel moved %u -> %ld\n", espChannel, (long)WiFi.channel(i));
         espChannel = WiFi.channel(i);
         prefs.begin("wledremote", false);
         prefs.putUChar("chan", espChannel);

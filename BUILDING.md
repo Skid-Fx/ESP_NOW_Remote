@@ -42,7 +42,10 @@ Libraries:
 
 ## Serial commands
 
-115200 baud, one command per line:
+115200 baud, one command per line. The remote sends nothing over USB until
+it receives a line (any command, or just Enter); from then it logs what it
+does until you send `bye` or it restarts. So the start-up log isn't shown:
+send `i` for the info.
 
 | Command | Action |
 |---|---|
@@ -50,6 +53,8 @@ Libraries:
 | `SKIDFX_UPDATE` | Shows the "Updating firmware" screen for the SkidFx updater |
 | `u` | Opens the Check for updates page |
 | `U` | Installs the update found by the last check |
+| `i` | Prints version, Wi-Fi, battery and presets |
+| `bye` | Stops the log (send before you stop reading) |
 | `h` | Lists the test commands |
 
 ## Publishing an OTA update
