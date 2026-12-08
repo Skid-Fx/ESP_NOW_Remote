@@ -2,8 +2,8 @@
 
 ## Hardware
 
-- Waveshare ESP32-S3-Touch-AMOLED-1.75 (tested on the GPS "-G" variant; works
-  without GPS)
+- Waveshare ESP32-S3-Touch-AMOLED-1.75 (tested on the ESP32-S3-Touch-AMOLED-1.75G/C;
+  works without GPS)
 - Optional LiPo battery (MX1.25 connector)
 
 ## Flashing a ready-made release

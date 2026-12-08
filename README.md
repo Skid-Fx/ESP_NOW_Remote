@@ -3,6 +3,8 @@
 A wireless touchscreen remote for your SkidFx lights. Pick an effect with one
 tap, from right beside the car.
 
+Tested on the Waveshare **ESP32-S3-Touch-AMOLED-1.75G/C**.
+
 ## What it does
 
 - **Your effects on the screen:** buttons show your effect names and colours,
