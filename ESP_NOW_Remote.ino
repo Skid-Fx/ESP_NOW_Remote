@@ -79,7 +79,7 @@ class QuietLog : public Print {
 static QuietLog Log;
 
 // ============================ USER CONFIG ==================================
-static const char *FW_VERSION = "1.0.7";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
+static const char *FW_VERSION = "1.0.8";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
 // SkidFx firmware updater identity (protocol 1, same as RevLink). The C model
 // with built-in battery gets its own hardware id when its build exists.
 static const char *PRODUCT_NAME = "Remote";
@@ -2648,15 +2648,16 @@ static void pollPwrButton() {
 // Nothing is sent until a line arrives (hello: any line, even empty); "bye" makes
 // it silent again. Replies to the line that turned it on are sent as usual.
 //   bye           -> bye, then silent until the next line
-//   SKIDFX_INFO   -> SKIDFX_INFO {"protocol":1,"product":"Remote","hardware":"A175","firmware":"2.0.0"}
+//   SKIDFX_INFO   -> SKIDFX_INFO {"protocol":1,"product":"Remote","hardware":"A175","firmware":"2.0.0","mac":"84c7bb61cf78"}
 //   SKIDFX_UPDATE -> SKIDFX_UPDATE OK, and the screen shows "Updating" for up to 30 s
 // Single-letter lines are bench/test commands (h lists them).
 static uint32_t updateShownAt = 0;
 
 static void handleCommand(const char *cmd) {
   if (strcmp(cmd, "SKIDFX_INFO") == 0) {
-    Log.printf("\nSKIDFX_INFO {\"protocol\":1,\"product\":\"%s\",\"hardware\":\"%s\",\"firmware\":\"%s\"}\n",
-                  PRODUCT_NAME, PRODUCT_HARDWARE, FW_VERSION);
+    // "mac" is the STA MAC: the address ESP-NOW presses come from, which controllers link.
+    Log.printf("\nSKIDFX_INFO {\"protocol\":1,\"product\":\"%s\",\"hardware\":\"%s\",\"firmware\":\"%s\",\"mac\":\"%s\"}\n",
+                  PRODUCT_NAME, PRODUCT_HARDWARE, FW_VERSION, myMac);
     return;
   }
   if (strcmp(cmd, "bye") == 0) {   // computer stops reading: silent again until the next line
