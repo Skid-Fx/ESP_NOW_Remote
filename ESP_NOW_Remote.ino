@@ -51,6 +51,10 @@
 #include <esp_sleep.h>
 #include <driver/rtc_io.h>
 #include <esp_heap_caps.h>
+#if ARDUINO_USB_MODE == 1
+#include "hal/usb_serial_jtag_ll.h"
+#define USB_RX_GUARD 1   // built-in USB serial: watch for a stalled receive
+#endif
 #include <vector>
 #include <algorithm>
 #include <Arduino_GFX_Library.h>
@@ -71,6 +75,7 @@
 // USB log stays silent until the computer sends a line (any command, or just
 // Enter): with nothing sent, an attached computer can't slow the remote down.
 static bool logOn = false;
+static uint32_t usbRescues = 0;   // times the USB guard had to drain the receive FIFO
 class QuietLog : public Print {
  public:
   size_t write(uint8_t c) override { return logOn ? Serial.write(c) : 1; }
@@ -79,7 +84,7 @@ class QuietLog : public Print {
 static QuietLog Log;
 
 // ============================ USER CONFIG ==================================
-static const char *FW_VERSION = "1.0.8";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
+static const char *FW_VERSION = "1.0.9";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
 // SkidFx firmware updater identity (protocol 1, same as RevLink). The C model
 // with built-in battery gets its own hardware id when its build exists.
 static const char *PRODUCT_NAME = "Remote";
@@ -2073,7 +2078,8 @@ static void printInfo() {
   moduleInfo();
   Log.printf("Remote MAC %s, channel %u, Wi-Fi \"%s\", %s\n", myMac, espChannel, wifiSsid,
                 synced ? "synced" : "generic");
-  Log.printf("Battery %d%%, USB %d, charging %d, done %d\n", batteryPct, onUsb, charging, chargeDone);
+  Log.printf("Battery %d%%, USB %d, charging %d, done %d, usb rescues %lu\n", batteryPct, onUsb, charging, chargeDone,
+             (unsigned long)usbRescues);
   for (auto &p : presets) Log.printf("  preset %3d  %s\n", p.id, p.name.c_str());
 }
 
@@ -2698,12 +2704,44 @@ static void handleCommand(const char *cmd) {
   else if (c == 'h') Log.println("u=check updates  U=install update  l=lock  i=info  j=remote.json  p=lights  n=page  1-8=preset  s=sync  g/G=GPS wake/sleep  b=battery sim  bye=stop logging");
 }
 
+// USB guard (same as SkidFx Sync). Seen on the remote: after a program opened
+// and closed the port, the computer's writes time out because nothing drains the
+// USB receive FIFO any more, and only a replug helped. If bytes sit in the FIFO
+// while the driver's queue stays empty, read them here and switch the receive
+// interrupt back on.
+#if USB_RX_GUARD
+static uint8_t rescueBuf[64];
+static int rescueLen = 0, rescuePos = 0;
+static void usbRxGuard() {
+  static uint32_t pendingSince = 0;
+  if (rescuePos < rescueLen) return;
+  if (!usb_serial_jtag_ll_rxfifo_data_available() || Serial.available()) { pendingSince = 0; return; }
+  if (!pendingSince) { pendingSince = millis() | 1; return; }
+  if (millis() - pendingSince < 200) return;   // the interrupt normally drains it within microseconds
+  pendingSince = 0;
+  portDISABLE_INTERRUPTS();
+  rescueLen = usb_serial_jtag_ll_read_rxfifo(rescueBuf, sizeof(rescueBuf));
+  usb_serial_jtag_ll_clr_intsts_mask(USB_SERIAL_JTAG_INTR_SERIAL_OUT_RECV_PKT);
+  usb_serial_jtag_ll_ena_intr_mask(USB_SERIAL_JTAG_INTR_SERIAL_OUT_RECV_PKT);
+  portENABLE_INTERRUPTS();
+  rescuePos = 0;
+  ++usbRescues;
+}
+static int serialAvail() { return (rescueLen - rescuePos) + Serial.available(); }
+static int serialRead() { return rescuePos < rescueLen ? rescueBuf[rescuePos++] : Serial.read(); }
+#else
+static void usbRxGuard() {}
+static int serialAvail() { return Serial.available(); }
+static int serialRead() { return Serial.read(); }
+#endif
+
 static void pollSerial() {
   static char line[40];
   static uint8_t used = 0;
   static bool overflow = false;
-  while (Serial.available()) {
-    const char c = Serial.read();
+  usbRxGuard();
+  while (serialAvail()) {
+    const char c = serialRead();
     logOn = true;   // any line turns the log on (until "bye" or a restart; i = info)
     if (c == '\n') {
       if (!overflow) { line[used] = 0; handleCommand(line); }
