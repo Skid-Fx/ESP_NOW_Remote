@@ -49,6 +49,7 @@
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <esp_sleep.h>
+#include <esp_task_wdt.h>
 #include <driver/rtc_io.h>
 #include <esp_heap_caps.h>
 #if ARDUINO_USB_MODE == 1
@@ -84,7 +85,7 @@ class QuietLog : public Print {
 static QuietLog Log;
 
 // ============================ USER CONFIG ==================================
-static const char *FW_VERSION = "1.0.9";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
+static const char *FW_VERSION = "1.1.0";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
 // SkidFx firmware updater identity (protocol 1, same as RevLink). The C model
 // with built-in battery gets its own hardware id when its build exists.
 static const char *PRODUCT_NAME = "Remote";
@@ -1291,6 +1292,7 @@ static void openKeyboard(const String &ssid) {
 static const char *progTitle = "Syncing", *progDone = "Synced", *progFail = "Sync failed";
 
 static void syncProgress(int pct, const char *err = nullptr) {
+  feedLoopWDT();   // long jobs report progress often; each report keeps the watchdog quiet
   gfx->fillScreen(BLACK);
   if (err) {
     drawLine(progFail, CX, 150, RED, 320, &FreeSansBold18pt7b);
@@ -1371,7 +1373,7 @@ static String buildRemoteJson() {
 // network it cannot find, so every request waits for the link and retries.
 static bool waitLink(uint32_t ms) {
   const uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < ms) delay(100);
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < ms) { feedLoopWDT(); delay(100); }
   return WiFi.status() == WL_CONNECTED;
 }
 
@@ -1380,6 +1382,7 @@ static constexpr int HTTP_TRIES = 4;
 static int httpGet(const String &url, String &body) {
   int code = -1;
   for (int t = 0; t < HTTP_TRIES; ++t) {
+    feedLoopWDT();
     if (t) { Log.printf("HTTP retry %d (%d) %s\n", t, code, url.c_str()); delay(600); }
     if (!waitLink(8000)) continue;
     HTTPClient http;
@@ -1396,6 +1399,7 @@ static int httpGet(const String &url, String &body) {
 static int httpPost(const String &url, const String &type, const String &body) {
   int code = -1;   // every POST here is safe to repeat
   for (int t = 0; t < HTTP_TRIES; ++t) {
+    feedLoopWDT();
     if (t) { Log.printf("HTTP retry %d (%d) %s\n", t, code, url.c_str()); delay(600); }
     if (!waitLink(8000)) continue;
     HTTPClient http;
@@ -1416,6 +1420,7 @@ static void waitTapOrBoot(uint32_t ms) {
   while (touchReady && touch.getPoint(xs, ys, 1)) delay(20);   // let go first
   while (millis() - t0 < ms) {
     if (digitalRead(BOOT_BTN) == LOW || (touchReady && touch.getPoint(xs, ys, 1))) break;
+    feedLoopWDT();
     delay(30);
   }
   while (digitalRead(BOOT_BTN) == LOW) delay(10);
@@ -1902,6 +1907,7 @@ static void otaFail(const char *msg) {
 }
 
 static void otaCheck() {
+  feedLoopWDT();
   if (!otaSsid[0]) { otaState = OTA_NO_WIFI; goScreen(SCR_OTA); return; }
   progTitle = "Checking"; progDone = "Checked"; progFail = "Check failed";
   syncProgress(0);
@@ -1954,6 +1960,7 @@ static void otaCheck() {
 }
 
 static void otaInstall() {
+  feedLoopWDT();
   if (!onUsb && batteryPct >= 0 && batteryPct < OTA_MIN_BATTERY) { otaFail("Charge the remote to 30% first"); return; }
   progTitle = "Updating"; progDone = "Updated"; progFail = "Update failed";
   syncProgress(0);
@@ -1982,6 +1989,7 @@ static void otaInstall() {
   uint32_t lastData = millis();
   bool ok = buf != nullptr;
   while (ok && done < len) {
+    feedLoopWDT();
     const int avail = s->available();
     if (avail > 0) {
       const int n = s->readBytes(buf, min(avail, OTA_BUF));
@@ -2080,6 +2088,9 @@ static void printInfo() {
                 synced ? "synced" : "generic");
   Log.printf("Battery %d%%, USB %d, charging %d, done %d, usb rescues %lu\n", batteryPct, onUsb, charging, chargeDone,
              (unsigned long)usbRescues);
+  Log.printf("Internal RAM free %u, lowest %u; last restart reason %d\n",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+             (int)esp_reset_reason());
   for (auto &p : presets) Log.printf("  preset %3d  %s\n", p.id, p.name.c_str());
 }
 
@@ -2650,12 +2661,304 @@ static void pollPwrButton() {
   }
 }
 
+// ------------------------- SkidFx Studio USB commands ------------------------
+// SKIDFX_STATE, SKIDFX_WIFI, SKIDFX_HOMEWIFI, SKIDFX_BUTTONS, SKIDFX_CLEAR.
+// Full description: USB_PROTOCOL.md. Passwords are never printed, only their length.
+
+static void usbRxGuard();
+static int serialAvail();
+static int serialRead();
+
+// Replies can be several KB; prints never wait (setTxTimeoutMs(0)), so write
+// in pieces as the USB buffer empties, giving up after 2 s with no progress.
+static void usbWriteAll(const String &s) {
+  if (!logOn) return;
+  const uint8_t *p = (const uint8_t *)s.c_str();
+  size_t left = s.length();
+  uint32_t lastMove = millis();
+  while (left) {
+    const int room = Serial.availableForWrite();
+    if (room > 0) {
+      const size_t n = Serial.write(p, min(left, (size_t)room));
+      p += n; left -= n;
+      if (n) lastMove = millis();
+    } else {
+      if (millis() - lastMove > 2000) return;   // nobody is reading
+      delay(1);
+    }
+  }
+}
+
+static String jsonEsc(const char *s) {
+  String o;
+  for (; *s; ++s) {
+    const uint8_t c = *s;
+    if (c == '"' || c == '\\') { o += '\\'; o += (char)c; }
+    else if (c < 0x20) { char b[8]; snprintf(b, sizeof(b), "\\u%04x", c); o += b; }
+    else o += (char)c;
+  }
+  return o;
+}
+
+// Small strict JSON reader for these commands: one object, string / integer
+// values and (for buttons) an array of [number, "name"] pairs.
+// JRead (types.h): read position and end of the text being parsed.
+static void jWs(JRead &j) { while (j.p < j.e && (*j.p == ' ' || *j.p == '\t' || *j.p == '\r' || *j.p == '\n')) ++j.p; }
+static bool jCh(JRead &j, char c) { jWs(j); if (j.p < j.e && *j.p == c) { ++j.p; return true; } return false; }
+static bool jStr(JRead &j, String &out) {
+  jWs(j);
+  if (j.p >= j.e || *j.p != '"') return false;
+  ++j.p;
+  out = "";
+  while (j.p < j.e) {
+    const uint8_t c = *j.p++;
+    if (c == '"') return true;
+    if (c < 0x20) return false;
+    if (out.length() > 128) return false;
+    if (c != '\\') { out += (char)c; continue; }
+    if (j.p >= j.e) return false;
+    const char x = *j.p++;
+    if (x == '"' || x == '\\' || x == '/') out += x;
+    else if (x == 'b') out += '\b';
+    else if (x == 'f') out += '\f';
+    else if (x == 'n') out += '\n';
+    else if (x == 'r') out += '\r';
+    else if (x == 't') out += '\t';
+    else if (x == 'u') {
+      if (j.e - j.p < 4) return false;
+      uint32_t u = 0;
+      for (int i = 0; i < 4; ++i) {
+        const char h = *j.p++;
+        u <<= 4;
+        if (h >= '0' && h <= '9') u |= h - '0';
+        else if (h >= 'a' && h <= 'f') u |= h - 'a' + 10;
+        else if (h >= 'A' && h <= 'F') u |= h - 'A' + 10;
+        else return false;
+      }
+      if (u == 0 || (u >= 0xD800 && u <= 0xDFFF)) return false;
+      if (u < 0x80) out += (char)u;
+      else if (u < 0x800) { out += (char)(0xC0 | (u >> 6)); out += (char)(0x80 | (u & 0x3F)); }
+      else { out += (char)(0xE0 | (u >> 12)); out += (char)(0x80 | ((u >> 6) & 0x3F)); out += (char)(0x80 | (u & 0x3F)); }
+    } else return false;
+  }
+  return false;
+}
+static bool jInt(JRead &j, long &v) {
+  jWs(j);
+  bool neg = false;
+  if (j.p < j.e && *j.p == '-') { neg = true; ++j.p; }
+  if (j.p >= j.e || *j.p < '0' || *j.p > '9') return false;
+  long x = 0;
+  while (j.p < j.e && *j.p >= '0' && *j.p <= '9') { x = x * 10 + (*j.p++ - '0'); if (x > 100000) return false; }
+  v = neg ? -x : x;
+  return true;
+}
+// Skips a value of a key this firmware does not know (string, number, true/false/null).
+static bool jSkip(JRead &j) {
+  jWs(j);
+  if (j.p >= j.e) return false;
+  if (*j.p == '"') { String s; return jStr(j, s); }
+  if (*j.p == '-' || (*j.p >= '0' && *j.p <= '9')) {
+    long v; if (!jInt(j, v)) return false;
+    while (j.p < j.e && (*j.p == '.' || *j.p == 'e' || *j.p == 'E' || *j.p == '+' || *j.p == '-' || (*j.p >= '0' && *j.p <= '9'))) ++j.p;
+    return true;
+  }
+  for (const char *w : {"true", "false", "null"}) {
+    const size_t n = strlen(w);
+    if ((size_t)(j.e - j.p) >= n && strncmp(j.p, w, n) == 0) { j.p += n; return true; }
+  }
+  return false;
+}
+static bool jEnd(JRead &j) { jWs(j); return j.p == j.e; }
+
+// Text that goes into fixed buffers and onto the screen: 1-max bytes, no control characters.
+static bool textOk(const String &s, size_t maxLen) {
+  if (!s.length() || s.length() > maxLen) return false;
+  for (size_t i = 0; i < s.length(); ++i) if ((uint8_t)s[i] < 0x20 || (uint8_t)s[i] == 0x7f) return false;
+  return true;
+}
+// Wi-Fi passwords: empty (open network) or 8-63 printable ASCII characters.
+static bool passOk(const String &p) {
+  if (!p.length()) return true;
+  if (p.length() < 8 || p.length() > 63) return false;
+  for (size_t i = 0; i < p.length(); ++i) if ((uint8_t)p[i] < 0x20 || (uint8_t)p[i] > 0x7e) return false;
+  return true;
+}
+
+static void usbState() {
+  prefs.begin("wledremote", true);
+  const uint8_t rjv = prefs.getUChar("rjv", 0);
+  prefs.end();
+  String o = "\nSKIDFX_STATE {\"synced\":";
+  o += synced ? "true" : "false";
+  o += ",\"ctrl\":\"" + jsonEsc(synced ? ctrlName : "") + "\"";
+  o += ",\"ssid\":\"" + jsonEsc(wifiSsid) + "\"";
+  o += ",\"pass\":"; o += wifiPass[0] ? "true" : "false";
+  o += ",\"passLen\":" + String(strlen(wifiPass));
+  o += ",\"homeSsid\":\"" + jsonEsc(otaSsid) + "\"";
+  o += ",\"homePassLen\":" + String(strlen(otaPass));
+  o += ",\"chan\":" + String(espChannel);
+  o += ",\"rjv\":" + String(rjv);
+  o += ",\"boot\":" + String(bootId);
+  o += ",\"usbRescues\":" + String(usbRescues);
+  o += ",\"buttons\":[";
+  if (synced) {
+    bool first = true;
+    for (auto &p : presets) {
+      if (!first) o += ',';
+      first = false;
+      o += "[" + String(p.id) + ",\"" + jsonEsc(p.name.c_str()) + "\"]";
+    }
+  }
+  o += "]}\n";
+  usbWriteAll(o);
+}
+
+// SKIDFX_WIFI / SKIDFX_HOMEWIFI: {"s":"<ssid>","p":"<password>"}; "p" may be left out (open).
+static void usbWifi(const char *name, const char *arg, bool home) {
+  char r[64];
+  if (home && strcmp(arg, "-") == 0) {
+    otaSsid[0] = 0; otaPass[0] = 0;
+    saveOtaWifi();
+    otaState = OTA_NO_WIFI;
+    uiDirty = true;
+    snprintf(r, sizeof(r), "\n%s OK\n", name); usbWriteAll(r);
+    return;
+  }
+  JRead j{arg, arg + strlen(arg)};
+  String s, p, key;
+  bool haveS = false, ok = jCh(j, '{');
+  if (ok && !jCh(j, '}')) {
+    do {
+      if (!jStr(j, key) || !jCh(j, ':')) { ok = false; break; }
+      if (key == "s") { if (!jStr(j, s)) { ok = false; break; } haveS = true; }
+      else if (key == "p") { if (!jStr(j, p)) { ok = false; break; } }
+      else if (!jSkip(j)) { ok = false; break; }
+    } while (jCh(j, ','));
+    ok = ok && jCh(j, '}');
+  }
+  ok = ok && jEnd(j) && haveS;
+  const char *err = !ok ? "badjson" : !textOk(s, 32) ? "badssid" : !passOk(p) ? "badpass" : nullptr;
+  if (err) { snprintf(r, sizeof(r), "\n%s ERR %s\n", name, err); usbWriteAll(r); return; }
+  if (home) {
+    strlcpy(otaSsid, s.c_str(), sizeof(otaSsid)); strlcpy(otaPass, p.c_str(), sizeof(otaPass));
+    saveOtaWifi();
+    if (otaState == OTA_NO_WIFI) otaState = OTA_IDLE;
+  } else {
+    strlcpy(wifiSsid, s.c_str(), sizeof(wifiSsid)); strlcpy(wifiPass, p.c_str(), sizeof(wifiPass));
+    saveWifi();
+  }
+  uiDirty = true;
+  snprintf(r, sizeof(r), "\n%s OK\n", name); usbWriteAll(r);
+}
+
+static bool parseButtons(const char *js, size_t n, String &ctrl, long &chan, long &boot, std::vector<PresetEntry> &out,
+                         bool &badValue) {
+  JRead j{js, js + n};
+  bool haveCtrl = false, haveChan = false, haveButtons = false;
+  boot = 0;
+  badValue = false;
+  String key;
+  if (!jCh(j, '{')) return false;
+  if (jCh(j, '}')) return false;
+  do {
+    if (!jStr(j, key) || !jCh(j, ':')) return false;
+    if (key == "ctrl") { if (!jStr(j, ctrl)) return false; haveCtrl = true; }
+    else if (key == "chan") { if (!jInt(j, chan)) return false; haveChan = true; }
+    else if (key == "boot") { if (!jInt(j, boot)) return false; }
+    else if (key == "buttons") {
+      if (!jCh(j, '[')) return false;
+      out.clear();
+      haveButtons = true;
+      if (!jCh(j, ']')) {
+        do {
+          long id; String name;
+          if (!jCh(j, '[') || !jInt(j, id) || !jCh(j, ',') || !jStr(j, name) || !jCh(j, ']')) return false;
+          if (out.size() >= 128) { badValue = true; continue; }
+          out.push_back({(int)id, name});
+        } while (jCh(j, ','));
+        if (!jCh(j, ']')) return false;
+      }
+    } else if (!jSkip(j)) return false;
+  } while (jCh(j, ','));
+  if (!jCh(j, '}') || !jEnd(j)) return false;
+  if (!haveCtrl || !haveChan || !haveButtons) return false;
+  // Values: nothing is applied unless all of them are good.
+  if (!textOk(ctrl, 32) || chan < 1 || chan > 13 || boot < 0 || boot > 250 || out.empty()) badValue = true;
+  for (size_t a = 0; a < out.size() && !badValue; ++a) {
+    if (out[a].id < 1 || out[a].id > 250 || !textOk(out[a].name, 32)) badValue = true;
+    for (size_t b = a + 1; b < out.size() && !badValue; ++b) if (out[a].id == out[b].id) badValue = true;
+  }
+  return true;
+}
+
+// SKIDFX_BUTTONS <bytes>, then exactly <bytes> bytes of JSON (no line end needed).
+static void usbButtons(const char *arg) {
+  char r[64];
+  char *end = nullptr;
+  const long n = strtol(arg, &end, 10);
+  if (!arg[0] || *end || n <= 0 || n > 16384) { usbWriteAll("\nSKIDFX_BUTTONS ERR size\n"); return; }
+  char *buf = (char *)malloc(n + 1);
+  if (!buf) { usbWriteAll("\nSKIDFX_BUTTONS ERR size\n"); return; }
+  long got = 0;
+  const uint32_t t0 = millis();
+  while (got < n && millis() - t0 < 3000) {
+    usbRxGuard();
+    while (got < n && serialAvail()) buf[got++] = (char)serialRead();
+    if (got < n) delay(1);
+  }
+  if (got < n) {
+    free(buf);
+    snprintf(r, sizeof(r), "\nSKIDFX_BUTTONS ERR timeout\n");
+    usbWriteAll(r);
+    return;
+  }
+  buf[n] = 0;
+  String ctrl; long chan = 0, boot = 0; bool badValue = false;
+  std::vector<PresetEntry> list;
+  const bool parsed = memchr(buf, 0, n) == nullptr && parseButtons(buf, n, ctrl, chan, boot, list, badValue);
+  free(buf);
+  if (!parsed || badValue) {
+    snprintf(r, sizeof(r), "\nSKIDFX_BUTTONS ERR %s\n", parsed ? "badvalue" : "badjson");
+    usbWriteAll(r);
+    return;
+  }
+  // Same as the end of a good Wi-Fi sync (runSync), minus everything on the controller side.
+  std::sort(list.begin(), list.end(), [](const PresetEntry &a, const PresetEntry &b) { return a.id < b.id; });
+  presets = list;
+  synced = true;
+  espChannel = (uint8_t)chan;
+  strlcpy(ctrlName, ctrl.c_str(), sizeof(ctrlName));
+  saveSync();
+  bootId = (int)boot;
+  saveBoot();
+  rebuildPages();
+  pageIdx = 0;
+  activeId = -1;
+  lastInputMs = millis();
+  if (pstate != PS_ACTIVE) setPowerState(PS_ACTIVE);
+  if (screen != SCR_MAIN) goScreen(SCR_MAIN);
+  setStatus("Updated by SkidFx Studio", 3000);
+  uiDirty = true;
+  snprintf(r, sizeof(r), "\nSKIDFX_BUTTONS OK %u\n", (unsigned)presets.size());
+  usbWriteAll(r);
+}
+
+static void usbClear() {
+  clearSync();
+  pageIdx = 0;
+  activeId = -1;
+  uiDirty = true;
+  usbWriteAll("\nSKIDFX_CLEAR OK\n");
+}
+
 // Serial is line based: each command ends with LF or CRLF.
 // Nothing is sent until a line arrives (hello: any line, even empty); "bye" makes
 // it silent again. Replies to the line that turned it on are sent as usual.
 //   bye           -> bye, then silent until the next line
 //   SKIDFX_INFO   -> SKIDFX_INFO {"protocol":1,"product":"Remote","hardware":"A175","firmware":"2.0.0","mac":"84c7bb61cf78"}
 //   SKIDFX_UPDATE -> SKIDFX_UPDATE OK, and the screen shows "Updating" for up to 30 s
+//   SKIDFX_STATE, SKIDFX_WIFI, SKIDFX_HOMEWIFI, SKIDFX_BUTTONS, SKIDFX_CLEAR: see USB_PROTOCOL.md
 // Single-letter lines are bench/test commands (h lists them).
 static uint32_t updateShownAt = 0;
 
@@ -2681,6 +2984,11 @@ static void handleCommand(const char *cmd) {
     Log.print("\nSKIDFX_UPDATE OK\n");
     return;
   }
+  if (strcmp(cmd, "SKIDFX_STATE") == 0) { usbState(); return; }
+  if (strcmp(cmd, "SKIDFX_CLEAR") == 0) { usbClear(); return; }
+  if (strncmp(cmd, "SKIDFX_WIFI ", 12) == 0) { usbWifi("SKIDFX_WIFI", cmd + 12, false); return; }
+  if (strncmp(cmd, "SKIDFX_HOMEWIFI ", 16) == 0) { usbWifi("SKIDFX_HOMEWIFI", cmd + 16, true); return; }
+  if (strncmp(cmd, "SKIDFX_BUTTONS ", 15) == 0) { usbButtons(cmd + 15); return; }
   if (!cmd[0] || cmd[1]) return;   // only single-letter test commands below
   const char c = cmd[0];
   if (c == 'j') Log.print(buildRemoteJson());
@@ -2736,7 +3044,7 @@ static int serialRead() { return Serial.read(); }
 #endif
 
 static void pollSerial() {
-  static char line[40];
+  static char line[257];   // SKIDFX_WIFI / SKIDFX_HOMEWIFI need up to about 220
   static uint8_t used = 0;
   static bool overflow = false;
   usbRxGuard();
@@ -2865,8 +3173,14 @@ static void quietIdleChips() {
 void setup() {
   const bool fromSleep = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0;
   Serial.setTxBufferSize(4096);   // room for the start-up log, since prints never wait
+  Serial.setRxBufferSize(17 * 1024);   // SKIDFX_BUTTONS sends up to 16 KB in one go; a full queue drops bytes
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);   // never wait on USB: a port left open but unread would stall each print
+  // Loop watchdog: a program stuck for 60 s restarts the remote (USB comes back
+  // with it). Long jobs (Wi-Fi sync, updates) feed it as they go.
+  const esp_task_wdt_config_t wdt = {.timeout_ms = 60000, .idle_core_mask = 0, .trigger_panic = true};
+  esp_task_wdt_reconfigure(&wdt);
+  enableLoopWDT();
   if (!fromSleep) delay(300);
   Log.printf("\n=== SkidFx ESPNOW Remote v%s (%s) ===\n", FW_VERSION, fromSleep ? "wake" : "power on");
   pinMode(BOOT_BTN, INPUT_PULLUP);

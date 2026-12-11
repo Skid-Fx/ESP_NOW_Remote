@@ -57,6 +57,11 @@ send `i` for the info.
 | `bye` | Stops the log (send before you stop reading) |
 | `h` | Lists the test commands |
 
+The full USB protocol, including the SkidFx Studio commands (`SKIDFX_STATE`,
+`SKIDFX_WIFI`, `SKIDFX_HOMEWIFI`, `SKIDFX_BUTTONS`, `SKIDFX_CLEAR`), is in
+[USB_PROTOCOL.md](USB_PROTOCOL.md). In the Arduino Serial Monitor, set the line
+ending to **Newline**.
+
 ## Publishing an OTA update
 
 Remotes use **Check for updates** to read the latest release of this

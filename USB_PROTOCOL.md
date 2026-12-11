@@ -1,0 +1,153 @@
+# SkidFx Remote USB protocol
+
+Firmware 1.1.0. This is how a computer program (SkidFx Studio, the firmware updater, or a
+serial terminal) talks to the remote over its USB cable.
+
+## Connection
+
+- USB serial (the ESP32-S3's built-in USB), 115200 baud. The baud rate does not matter on this
+  port, but set it anyway for terminal programs.
+- One command per line, ended by a line feed (`\n`). A carriage return before it (`\r\n`) is
+  ignored. In the Arduino Serial Monitor set the line ending to **Newline**: with
+  "No Line Ending" the remote never sees the end of the command and does not reply.
+- Lines longer than 256 characters are dropped whole.
+- **The remote is silent until it receives a line.** Any line (even an empty one) turns its
+  output on; `bye` turns it off again. This keeps an unread port from slowing the remote.
+- Every reply starts on a fresh line with the command name, so it can be found among the log
+  lines, e.g. `\nSKIDFX_STATE {...}\n`.
+- Errors are `<COMMAND> ERR <reason>`, with one word as the reason (listed below).
+- **Passwords are never printed**, not in replies and not in the log; only their length.
+- Commands are answered in every power state while the remote is on USB (it does not sleep on
+  USB). If a command gets no reply, wait a second and send it again.
+
+## Product commands
+
+### `SKIDFX_INFO`
+
+```
+SKIDFX_INFO {"protocol":1,"product":"Remote","hardware":"A175","firmware":"1.1.0","mac":"84c7bb61cf78"}
+```
+
+`mac` is the address the remote's button presses come from (ESP-NOW), the one a light
+controller or SkidFx Sync links. A program can use `"firmware"` ≥ 1.1.0 to know the commands
+below exist.
+
+### `SKIDFX_UPDATE`
+
+Reply `SKIDFX_UPDATE OK`. The screen shows "Updating" for up to 30 s while a firmware updater
+flashes the remote over USB.
+
+### `SKIDFX_STATE` (1.1.0)
+
+What the remote holds, as one JSON line (it can be several KB with many buttons):
+
+```
+SKIDFX_STATE {"synced":true,"ctrl":"SkidFx Sync C3_2","ssid":"SkidFx_Sync","pass":true,"passLen":8,"homeSsid":"MyHome","homePassLen":12,"chan":6,"rjv":2,"boot":0,"usbRescues":0,"buttons":[[1,"Rotate 1"],[3,"Aqua rotate"]]}
+```
+
+| Field | Meaning |
+|---|---|
+| `synced` | `false` in generic mode (then `ctrl` is `""` and `buttons` is `[]`) |
+| `ctrl` | device name saved at the last sync |
+| `ssid` | the network **Sync presets** joins (`""` if none) |
+| `pass`, `passLen` | whether a password is saved for it, and its length in bytes (0 = open or none) |
+| `homeSsid` | the network **Check for updates** joins, home Wi-Fi or a phone hotspot (`""` if none) |
+| `homePassLen` | length in bytes of its password (0 = open or none) |
+| `chan` | Wi-Fi channel the remote sends button presses on first |
+| `rjv` | button code scheme saved with the last sync (2 = current) |
+| `boot` | start-up effect number (0 = none) |
+| `usbRescues` | times the USB guard had to unstick the USB receive (see below) |
+| `buttons` | `[number, name]` for each synced effect, sorted by number |
+
+Text is JSON-escaped.
+
+### `SKIDFX_WIFI {"s":"<ssid>","p":"<password>"}` (1.1.0)
+
+Saves the network **Sync presets** joins, exactly as picking it and typing its password in
+Settings. It does not connect or sync.
+
+- `s`: 1–32 bytes. `p`: empty or left out (open network), or 8–63 printable ASCII characters.
+  Values are JSON strings (`\"`, `\\`, `\uXXXX` allowed). Unknown keys are ignored.
+- Reply `SKIDFX_WIFI OK`, or `SKIDFX_WIFI ERR badjson` / `ERR badssid` / `ERR badpass`.
+  On an error nothing changes.
+
+### `SKIDFX_HOMEWIFI {"s":"<ssid>","p":"<password>"}` (1.1.0)
+
+Saves the network **Check for updates** joins (home Wi-Fi or a phone hotspot), the same one
+that can be picked on the remote's update screen. It does not connect or check for updates.
+
+- Same rules and replies as `SKIDFX_WIFI`, with `SKIDFX_HOMEWIFI` in place of `SKIDFX_WIFI`.
+- `SKIDFX_HOMEWIFI -` clears it. Reply `SKIDFX_HOMEWIFI OK`.
+- Read it back with `SKIDFX_STATE`: `homeSsid` and `homePassLen`, never the password.
+
+### `SKIDFX_BUTTONS <bytes>` (1.1.0)
+
+Writes the button list. The command line gives the byte count; exactly that many bytes of
+UTF-8 JSON follow, with no line ending needed after them:
+
+```
+SKIDFX_BUTTONS 90
+{"ctrl":"SkidFx Sync C3_2","chan":6,"boot":0,"buttons":[[1,"Rotate 1"],[3,"Aqua rotate"]]}
+```
+
+- `ctrl`: 1–32 bytes, shown as the device name.
+- `chan`: 1–13, the channel button presses go out on first. At each power-on the remote looks
+  for its saved Sync network and, if that network is on another channel, follows it.
+- `boot`: start-up effect number, 0–250 (0 = none). Optional, default 0.
+- `buttons`: 1–128 entries of `[number, "name"]`, numbers 1–250 with no duplicates, names
+  1–32 bytes. Any order.
+- `<bytes>` is at most 16384; the body must arrive within 3 s.
+- On success the remote saves and shows it exactly as after a successful Wi-Fi sync, wakes the
+  screen and shows "Updated by SkidFx Studio" for 3 s. It does not join Wi-Fi or change anything
+  on the light controllers: the program sending it does that side.
+- Reply `SKIDFX_BUTTONS OK <count>`, or `SKIDFX_BUTTONS ERR size` (bad or too big byte count),
+  `ERR timeout` (body too short or too slow), `ERR badjson`, `ERR badvalue`. On an error nothing
+  changes.
+
+### `SKIDFX_CLEAR` (1.1.0)
+
+Back to generic mode, as Settings > Clear sync: forgets the buttons and device name, keeps the
+saved networks. Reply `SKIDFX_CLEAR OK`.
+
+### `bye`
+
+Reply `bye`, then the remote is silent until the next line.
+
+## Button codes
+
+The codes the remote sends (WiZmote format over ESP-NOW) and the remote.json a light controller
+needs for them:
+
+- Code = effect number, except effects 1, 2, 8 and 9, which use codes 251, 252, 253 and 254.
+- Codes 1, 2, 8 and 9 stay the standard on / off / dimmer / brighter.
+- remote.json: `{"<code>": {"label": "<name>", "cmd": {"ps": <number>}}, …}`
+- The scheme version is `rjv` in `SKIDFX_STATE` (currently 2). It changes only if this scheme
+  changes.
+
+## Test commands
+
+Single letters for bench testing; `h` lists them. Not for products: they may change without
+notice.
+
+| Command | Does |
+|---|---|
+| `h` | list the test commands |
+| `i` | info: version, MAC, channel, networks, battery, USB rescue count, button list |
+| `j` | print the remote.json for the current buttons |
+| `p` | lights on / off |
+| `n` | next page |
+| `1`–`8` | press that button on the current page |
+| `s` | run Sync presets (Wi-Fi) |
+| `u` / `U` | check for an update / install it |
+| `l` | lock / unlock the screen |
+| `b` | battery simulation on / off |
+| `g` / `G` | GPS wake / sleep (GPS boards only) |
+
+## USB reliability
+
+- **USB guard (1.0.9):** if bytes from the computer sit in the USB receive buffer for 200 ms
+  without being read, the remote reads them itself and switches USB receive back on.
+  `usbRescues` counts how often that happened.
+- **Watchdog (1.1.0):** if the remote's program stops for 60 s, it restarts, and USB comes back
+  with it.
+- If the port still does not answer, unplug the remote and plug it back in.

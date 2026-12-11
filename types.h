@@ -42,3 +42,8 @@ enum Screen { SCR_MAIN, SCR_MENU, SCR_NETS, SCR_KEYS, SCR_ABOUT, SCR_CONFIRM, SC
 enum PinFor { PIN_FOR_SYNC, PIN_FOR_BOOT };
 enum ConfirmWhat { CONFIRM_CLEAR, CONFIRM_RESET, CONFIRM_BOOT, CONFIRM_SLOT };
 enum PowerState { PS_ACTIVE, PS_DIM, PS_OFF };
+
+// Read position for the USB commands' small JSON reader.
+struct JRead {
+  const char *p, *e;
+};
