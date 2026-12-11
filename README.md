@@ -52,6 +52,26 @@ you can try again. Every version is listed on the
 [Releases](https://github.com/Skid-Fx/ESP_NOW_Remote/releases) page; to install
 one over USB instead, see [BUILDING.md](BUILDING.md).
 
+## Setting up over USB (SkidFx Studio)
+
+Since version 1.1.0, SkidFx Studio can set up the remote through its USB
+cable, with no typing on the round screen:
+
+- **Load your effects** onto the buttons straight from your project; the
+  remote shows "Updated by SkidFx Studio"
+- **Check** whether the remote's buttons match your project
+- **Set the Wi-Fi networks:** the one **Sync** uses in the car, and the home
+  Wi-Fi or hotspot used for updates. Passwords are never shown, not even to
+  Studio, only how long they are
+- **Clear** the remote back to its out-of-the-box buttons
+
+The remote's own **Sync** in the menu keeps working as before. If the remote
+ever stops answering over USB it recovers by itself; if not, unplug it and plug
+it back in.
+
+The full USB command list, for makers writing their own tools, is in
+[USB_PROTOCOL.md](USB_PROTOCOL.md).
+
 ## For makers
 
 This project is open source. Build instructions, hardware details and credits
