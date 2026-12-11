@@ -1,6 +1,6 @@
 # SkidFx Remote USB protocol
 
-Firmware 1.1.0. This is how a computer program (SkidFx Studio, the firmware updater, or a
+Firmware 1.1.1. This is how a computer program (SkidFx Studio, the firmware updater, or a
 serial terminal) talks to the remote over its USB cable.
 
 ## Connection
@@ -30,7 +30,7 @@ serial terminal) talks to the remote over its USB cable.
 ### `SKIDFX_INFO`
 
 ```
-SKIDFX_INFO {"protocol":1,"product":"Remote","hardware":"A175","firmware":"1.1.0","mac":"84c7bb61cf78"}
+SKIDFX_INFO {"protocol":1,"product":"Remote","hardware":"A175","firmware":"1.1.1","mac":"84c7bb61cf78"}
 ```
 
 `mac` is the address the remote's button presses come from (ESP-NOW), the one a light
@@ -52,7 +52,7 @@ SKIDFX_STATE {"synced":true,"ctrl":"SkidFx Sync C3_2","ssid":"SkidFx_Sync","pass
 
 | Field | Meaning |
 |---|---|
-| `synced` | `false` in generic mode (then `ctrl` is `""` and `buttons` is `[]`) |
+| `synced` | `false` in generic mode (then `ctrl` is `""` and `buttons` is `[]`); `true` with `buttons` `[]` when the device has no effects (1.1.1) |
 | `ctrl` | device name saved at the last sync |
 | `ssid` | the network **Sync presets** joins (`""` if none) |
 | `pass`, `passLen` | whether a password is saved for it, and its length in bytes (0 = open or none) |
@@ -99,8 +99,10 @@ SKIDFX_BUTTONS 90
 - `chan`: 1–13, the channel button presses go out on first. At each power-on the remote looks
   for its saved Sync network and, if that network is on another channel, follows it.
 - `boot`: start-up effect number, 0–250 (0 = none). Optional, default 0.
-- `buttons`: 1–128 entries of `[number, "name"]`, numbers 1–250 with no duplicates, names
-  1–32 bytes. Any order.
+- `buttons`: 0–128 entries of `[number, "name"]`, numbers 1–250 with no duplicates, names
+  1–32 bytes. Any order. An empty list (1.1.1; 1.1.0 rejects it with `badvalue`) means the
+  device has no effects: the remote stays synced to it, greys out every button and shows
+  "No effects".
 - `<bytes>` is at most 16384; the body must arrive within 3 s.
 - On success the remote saves and shows it exactly as after a successful Wi-Fi sync, wakes the
   screen and shows "Updated by SkidFx Studio" for 3 s. It does not join Wi-Fi or change anything

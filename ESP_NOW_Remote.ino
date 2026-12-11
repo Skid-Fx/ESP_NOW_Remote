@@ -85,7 +85,7 @@ class QuietLog : public Print {
 static QuietLog Log;
 
 // ============================ USER CONFIG ==================================
-static const char *FW_VERSION = "1.1.0";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
+static const char *FW_VERSION = "1.1.1";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
 // SkidFx firmware updater identity (protocol 1, same as RevLink). The C model
 // with built-in battery gets its own hardware id when its build exists.
 static const char *PRODUCT_NAME = "Remote";
@@ -472,7 +472,9 @@ static void loadSettings() {
   bootId = prefs.getInt("boot", 0);
   needResync = prefs.getUChar("rjv", 0) < REMOTE_JSON_VER;
   presets.clear();
+  bool hasList = false;
   if (synced) {
+    hasList = prefs.isKey("plist");
     String blob = prefs.getString("plist", "");
     int start = 0;
     while (start < (int)blob.length()) {
@@ -486,7 +488,9 @@ static void loadSettings() {
   }
   prefs.end();
   if (espChannel < 1 || espChannel > 13) espChannel = DEFAULT_CHANNEL;
-  if (synced && presets.empty()) synced = false;
+  // Synced with an empty list (the controller has no effects) stays synced; only a
+  // sync saved without any list at all falls back to generic mode.
+  if (synced && presets.empty() && !hasList) synced = false;
   rebuildPages();
 }
 
@@ -923,7 +927,8 @@ static void drawMain() {
   aaRing(CX, CY, CENTER_R, 4.0f, powerOn ? GREEN : RED);
   drawLine(powerOn ? "ON" : "OFF", CX, CY - 56, powerOn ? GREEN : RED, 120, &FreeSansBold9pt7b);
   const bool showStatus = statusText[0] && millis() < statusUntil;
-  const char *idle = (synced && ctrlName[0]) ? ctrlName : "Ready";
+  const char *idle = (synced && presets.empty()) ? "No effects"   // controller has none: buttons greyed out
+                   : (synced && ctrlName[0]) ? ctrlName : "Ready";
   const PresetEntry *ap = activeId > 0 ? presetById(activeId) : nullptr;
   char genericName[16];
   if (activeId > 0 && !synced) snprintf(genericName, sizeof(genericName), "Preset %d", activeId);
@@ -1540,7 +1545,8 @@ static bool runSync() {
     syncProgress(40);
 
     String body;
-    if (httpGet(host + "/json/info", body) == 200) {
+    const bool infoOk = httpGet(host + "/json/info", body) == 200;
+    if (infoOk) {
       const int a = body.indexOf("\"name\":\"");
       if (a >= 0) {
         const int e = body.indexOf('"', a + 8);
@@ -1550,6 +1556,7 @@ static bool runSync() {
     body = String();
     int code = httpGet(host + "/presets.json", body);
     if (code == 200) parsePresets(body, list);
+    else if (code == 404 && infoOk) code = 200;   // a controller that never had effects has no file: same as none
     body = String();
     std::sort(list.begin(), list.end(), [](const PresetEntry &a, const PresetEntry &b) { return a.id < b.id; });
     if ((int)list.size() > MAX_PRESETS) list.resize(MAX_PRESETS);
@@ -1558,9 +1565,7 @@ static bool runSync() {
 
     if (code != 200) {
       snprintf(err, sizeof(err), "No SkidFx Controller found on %s", wifiSsid);
-    } else if (list.empty()) {
-      snprintf(err, sizeof(err), "The controller has no presets saved");
-    } else {
+    } else {   // no effects is valid too: the remote links, its buttons grey out and it shows "No effects"
       if (ctrlPin[0])   // unlock settings first (stays unlocked 15 min)
         httpPost(host + "/json/state", "application/json", "{\"pin\":\"" + String(ctrlPin) + "\"}");
       const std::vector<PresetEntry> old = presets;
@@ -2884,7 +2889,7 @@ static bool parseButtons(const char *js, size_t n, String &ctrl, long &chan, lon
   if (!jCh(j, '}') || !jEnd(j)) return false;
   if (!haveCtrl || !haveChan || !haveButtons) return false;
   // Values: nothing is applied unless all of them are good.
-  if (!textOk(ctrl, 32) || chan < 1 || chan > 13 || boot < 0 || boot > 250 || out.empty()) badValue = true;
+  if (!textOk(ctrl, 32) || chan < 1 || chan > 13 || boot < 0 || boot > 250) badValue = true;   // an empty list = no effects
   for (size_t a = 0; a < out.size() && !badValue; ++a) {
     if (out[a].id < 1 || out[a].id > 250 || !textOk(out[a].name, 32)) badValue = true;
     for (size_t b = a + 1; b < out.size() && !badValue; ++b) if (out[a].id == out[b].id) badValue = true;
