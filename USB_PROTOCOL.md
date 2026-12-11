@@ -7,6 +7,11 @@ serial terminal) talks to the remote over its USB cable.
 
 - USB serial (the ESP32-S3's built-in USB), 115200 baud. The baud rate does not matter on this
   port, but set it anyway for terminal programs.
+- **Open the port with DTR and RTS both off.** On this chip those two lines drive reset and the
+  boot-mode pin: turning them on (for example .NET `SerialPort` with `DtrEnable`/`RtsEnable`
+  set to true) can restart the remote into its firmware-download mode. The screen then keeps its
+  last picture and nothing responds until the remote is restarted (replug, or the flashing tool's
+  hard reset). Firmware updaters use these lines on purpose; nothing else should.
 - One command per line, ended by a line feed (`\n`). A carriage return before it (`\r\n`) is
   ignored. In the Arduino Serial Monitor set the line ending to **Newline**: with
   "No Line Ending" the remote never sees the end of the command and does not reply.
