@@ -11,7 +11,8 @@
 // greyed out. Works with any WLED that has this remote's MAC linked.
 //
 // SYNCED: Settings > Sync joins the controller's Wi-Fi (normally "WLED-AP"),
-// reads its presets, uploads a remote.json that maps code N -> preset N,
+// reads its presets, uploads a remote.json that maps a code to each preset
+// (scheme 3: never a stock WiZmote code, so WiZ remotes keep working),
 // links this remote and turns ESP-NOW on if needed. Every button shows its
 // real preset number; page P holds presets 8P+1..8P+8; empty numbers are
 // greyed out and pages without presets are skipped.
@@ -35,7 +36,7 @@
 //   - data[0] 0x91 / 0x81 marks a WiZmote packet; length must be exactly 13.
 //   - WLED drops a packet whose sequence equals the LAST accepted sequence.
 //   - remote.json keys are decimal button codes, checked BEFORE the built-in
-//     buttons, so a synced controller can map code 1 to preset 1, etc.
+//     buttons, so remote.json must never hold a stock WiZmote code.
 //   - The remote must be on the Wi-Fi channel WLED uses.
 // ===========================================================================
 #include <Arduino.h>
@@ -85,7 +86,7 @@ class QuietLog : public Print {
 static QuietLog Log;
 
 // ============================ USER CONFIG ==================================
-static const char *FW_VERSION = "1.1.1";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
+static const char *FW_VERSION = "1.2.0";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
 // SkidFx firmware updater identity (protocol 1, same as RevLink). The C model
 // with built-in battery gets its own hardware id when its build exists.
 static const char *PRODUCT_NAME = "Remote";
@@ -111,22 +112,16 @@ static constexpr int PER_PAGE = 8;
 static constexpr int MAX_PRESET_ID = 250;
 static constexpr int MAX_PRESETS = 128;
 static constexpr int GENERIC_ACTIVE = 7;             // WiZmote buttons 16-22
-// Stock WLED meanings, left free in remote.json so they work in both modes
-// (and for any other WiZmote-style remote on the same controller).
+// Stock WiZmote / WiZ button codes (WLED remote.cpp). The remote only ever sends them
+// for their stock meaning and never writes them into remote.json, so a WiZ remote
+// linked to the same controller keeps working next to this one.
 static constexpr uint8_t CODE_ON = 1, CODE_OFF = 2, CODE_BRI_DOWN = 8, CODE_BRI_UP = 9;
-// Synced presets 1, 2, 8 and 9 would collide with those, so they travel on
-// spare codes 251-254 (WLED preset IDs stop at 250). Every other preset
-// uses its own number as its code.
-static constexpr uint8_t REMOTE_JSON_VER = 2;   // bump when the code scheme changes
-static uint8_t presetCode(int id) {
-  switch (id) {
-    case 1: return 251;
-    case 2: return 252;
-    case 8: return 253;
-    case 9: return 254;
-    default: return (uint8_t)id;
-  }
+static bool isStockCode(int c) {
+  return c == 0 || c == 1 || c == 2 || c == 3 || c == 8 || c == 9 ||   // on, off, night, dimmer, brighter
+         (c >= 16 && c <= 22) ||                                       // buttons 1-7 (presets 1-7)
+         (c >= 100 && c <= 103);                                       // WiZ smart button on/off/bri
 }
+static constexpr uint8_t REMOTE_JSON_VER = 3;   // bump when the code scheme changes
 
 // ------------------------------- Hardware ----------------------------------
 #define LCD_CS    12
@@ -437,6 +432,21 @@ static uint8_t espChannel = DEFAULT_CHANNEL;
 static const PresetEntry *presetById(int id) {
   for (auto &p : presets) if (p.id == id) return &p;
   return nullptr;
+}
+
+// Code scheme 3 (see USB_PROTOCOL.md, "Button codes"). An effect whose number is not a
+// stock code uses its number. Effects whose number is a stock code, in ascending order,
+// take the next code from 255, 254, 253, ... down, skipping stock codes and every number
+// that is itself an effect in the list. With at most 128 effects there is always room.
+static uint8_t presetCode(int id) {
+  if (!isStockCode(id)) return (uint8_t)id;
+  int rank = 0;   // stock-numbered effects before this one
+  for (auto &p : presets) { if (p.id == id) break; if (isStockCode(p.id)) ++rank; }
+  for (int c = 255; c >= 1; --c) {
+    if (isStockCode(c) || presetById(c)) continue;
+    if (rank-- == 0) return (uint8_t)c;
+  }
+  return 0;   // unreachable with <= 128 effects
 }
 
 static bool idUsable(int id) {
@@ -1370,7 +1380,7 @@ static String buildRemoteJson() {
     js += "  \"" + String(presetCode(p.id)) + "\": {\"label\": \"" + jsonSafe(p.name) + "\", \"cmd\": {\"ps\": " + String(p.id) + "}}";
     js += i + 1 < presets.size() ? ",\n" : "\n";
   }
-  js += "}\n";   // codes 1, 2, 8, 9 stay stock: on, off, dimmer, brighter
+  js += "}\n";   // no stock code ever appears here (scheme 3)
   return js;
 }
 
@@ -2812,7 +2822,7 @@ static void usbState() {
     for (auto &p : presets) {
       if (!first) o += ',';
       first = false;
-      o += "[" + String(p.id) + ",\"" + jsonEsc(p.name.c_str()) + "\"]";
+      o += "[" + String(p.id) + ",\"" + jsonEsc(p.name.c_str()) + "\"," + String(presetCode(p.id)) + "]";
     }
   }
   o += "]}\n";

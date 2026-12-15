@@ -47,7 +47,7 @@ flashes the remote over USB.
 What the remote holds, as one JSON line (it can be several KB with many buttons):
 
 ```
-SKIDFX_STATE {"synced":true,"ctrl":"SkidFx Sync C3_2","ssid":"SkidFx_Sync","pass":true,"passLen":8,"homeSsid":"MyHome","homePassLen":12,"chan":6,"rjv":2,"boot":0,"usbRescues":0,"buttons":[[1,"Rotate 1"],[3,"Aqua rotate"]]}
+SKIDFX_STATE {"synced":true,"ctrl":"SkidFx Sync C3_2","ssid":"SkidFx_Sync","pass":true,"passLen":8,"homeSsid":"MyHome","homePassLen":12,"chan":6,"rjv":3,"boot":0,"usbRescues":0,"buttons":[[1,"Rotate 1",255],[3,"Aqua rotate",254],[4,"Fire",4]]}
 ```
 
 | Field | Meaning |
@@ -59,10 +59,10 @@ SKIDFX_STATE {"synced":true,"ctrl":"SkidFx Sync C3_2","ssid":"SkidFx_Sync","pass
 | `homeSsid` | the network **Check for updates** joins, home Wi-Fi or a phone hotspot (`""` if none) |
 | `homePassLen` | length in bytes of its password (0 = open or none) |
 | `chan` | Wi-Fi channel the remote sends button presses on first |
-| `rjv` | button code scheme saved with the last sync (2 = current) |
+| `rjv` | button code scheme saved with the last sync (3 = current since 1.2.0; below 3 the remote asks for a re-sync) |
 | `boot` | start-up effect number (0 = none) |
 | `usbRescues` | times the USB guard had to unstick the USB receive (see below) |
-| `buttons` | `[number, name]` for each synced effect, sorted by number |
+| `buttons` | `[number, name, code]` for each synced effect, sorted by number. `code` (1.2.0) is the button code the remote sends for it; 1.1.x sends `[number, name]` |
 
 Text is JSON-escaped.
 
@@ -122,14 +122,49 @@ Reply `bye`, then the remote is silent until the next line.
 
 ## Button codes
 
-The codes the remote sends (WiZmote format over ESP-NOW) and the remote.json a light controller
-needs for them:
+The codes the remote sends (WiZmote format over ESP-NOW) and the remote.json it writes on a
+light controller. Scheme 3, firmware 1.2.0 and later (`rjv` 3).
 
-- Code = effect number, except effects 1, 2, 8 and 9, which use codes 251, 252, 253 and 254.
-- Codes 1, 2, 8 and 9 stay the standard on / off / dimmer / brighter.
-- remote.json: `{"<code>": {"label": "<name>", "cmd": {"ps": <number>}}, …}`
-- The scheme version is `rjv` in `SKIDFX_STATE` (currently 2). It changes only if this scheme
-  changes.
+**Stock codes.** The remote sends these only for their stock meaning and never puts them in
+remote.json, so a WiZ remote linked to the same controller keeps working:
+
+| Code | Stock meaning |
+|---|---|
+| 0 | (never sent) |
+| 1, 2 | on, off |
+| 3 | night |
+| 8, 9 | dimmer, brighter |
+| 16–22 | buttons 1–7 (effects 1–7); the remote uses these in generic mode |
+| 100–103 | WiZ smart button: on, off, brighter, dimmer |
+
+**Effect codes.** From the whole button list (effect numbers 1–250, at most 128):
+
+1. An effect whose number is not a stock code uses its number as its code.
+2. The effects whose number is a stock code (1, 2, 3, 8, 9, 16–22, 100–103), in ascending
+   order, take codes one by one from 255, 254, 253, … counting down. Skip a code if it is a
+   stock code or the number of any effect in the list.
+
+Examples, for a list that has effects 1, 2, 3, 8, 9, 16, 17, 18, 19 and 250 and nothing else:
+1 → 255, 2 → 254, 3 → 253, 8 → 252, 9 → 251, 16 → 249, 17 → 248, 18 → 247, 19 → 246,
+250 → 250. Adding effects 247 and 249 to that list makes 16 → 248, 17 → 246, 18 → 245,
+19 → 244, while 247 → 247 and 249 → 249.
+
+The code of an effect whose number is not a stock code never changes. The code of an effect
+whose number is a stock code can change when the list changes, so remote.json and the remote's
+buttons must always be written from the same list.
+
+**remote.json** (replaces the whole file):
+
+```
+{
+  "255": {"label": "Rotate 1", "cmd": {"ps": 1}},
+  "254": {"label": "Aqua rotate", "cmd": {"ps": 3}},
+  "4": {"label": "Fire", "cmd": {"ps": 4}}
+}
+```
+
+One entry per effect, in effect-number order: key = code as a decimal string, `label` = effect
+name (`\` becomes `/`, `"` becomes `'`), `cmd.ps` = effect number. No other keys.
 
 ## Test commands
 
