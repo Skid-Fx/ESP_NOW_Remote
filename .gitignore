@@ -5,3 +5,5 @@ build/
 .vscode/
 TODO.md
 src/local/
+CLAUDE.md
+claude-notes/
