@@ -1069,9 +1069,11 @@ static void drawAbout() {
   }
   char t[48];
   snprintf(t, sizeof(t), "Remote v%s (%s)", FW_VERSION, PRODUCT_HARDWARE);
-  drawLine(t, CX, 336, GREY, 300, &FreeSansBold9pt7b);
-  snprintf(t, sizeof(t), "MAC %s  ch %u", myMac, espChannel);
-  drawLine(t, CX, 360, GREY, 300, &FreeSansBold9pt7b);
+  drawLine(t, CX, 322, GREY, 390, &FreeSansBold12pt7b);
+  char macUp[sizeof(myMac)];   // shown in capitals; myMac stays lowercase for WLED's linked list
+  for (size_t i = 0; i < sizeof(myMac); ++i) macUp[i] = toupper((unsigned char)myMac[i]);
+  snprintf(t, sizeof(t), "MAC %s  ch %u", macUp, espChannel);
+  drawLine(t, CX, 353, GREY, 390, &FreeSansBold12pt7b);
   button({158, 380, 150, 44}, "Back", PANEL_C, GREY, WHITE, pressedButton == 0);
   if (notYet) {   // BOOT held on About (module)
     gfx->fillRoundRect(CX - 120, CY - 45, 240, 90, 24, PANEL_C);
