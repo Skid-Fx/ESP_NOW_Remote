@@ -606,7 +606,7 @@ static void printPowerLog() {
     const char *w = e.what == 'R' ? "start-up, reason" : e.what == 'O' ? "screen off" : e.what == 'S' ? "deep sleep"
                   : e.what == 'B' ? "woke by BOOT" : e.what == 'P' ? "woke by PWR" : "USB plugged in";
     Log.printf("  %lu s ago, %u mV: %s", (unsigned long)(now - e.t), e.mv, w);
-    if (e.what == 'R') Log.printf(" %u, wake cause %u", e.info & 15, e.info >> 4);   // cause 2 = BOOT, 4 = timer
+    if (e.what == 'R') Log.printf(" %u, wake cause %u", e.info & 15, e.info >> 4);   // cause 2 = BOOT, 3 = PWR, 4 = timer
     Log.println();
   }
 }
@@ -2215,7 +2215,7 @@ static void holdResets(bool on) {
 }
 
 static void goDeepSleep() {
-  Log.println("Deep sleep (BOOT to wake)");
+  Log.println("Deep sleep");
   if (logOn) Serial.flush();
   radioDown();
   panel->setBrightness(0);
@@ -2224,12 +2224,15 @@ static void goDeepSleep() {
   touchSleep();
   if (imuReady) imu.powerDown();
   notePower('S', 0);
-  while (digitalRead(BOOT_BTN) == LOW) delay(10);
+  // PWR wakes too where it has its own pin (1.75C; pulled up on the board, high while pressed)
+  const bool pwrWakes = board->pwrBtn >= 0 && rtc_gpio_is_valid_gpio((gpio_num_t)board->pwrBtn);
+  while (digitalRead(BOOT_BTN) == LOW || (pwrWakes && pwrPressed())) delay(10);
   holdResets(true);
   rtc_gpio_pullup_en(GPIO_NUM_0);
   rtc_gpio_pulldown_dis(GPIO_NUM_0);
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);   // lightNap()'s 250 ms timer would end this sleep too
   esp_sleep_enable_ext0_wakeup(GPIO_NUM_0, 0);
+  if (pwrWakes) esp_sleep_enable_ext1_wakeup(1ULL << board->pwrBtn, ESP_EXT1_WAKEUP_ANY_HIGH);
   esp_deep_sleep_start();
 }
 
@@ -2698,6 +2701,9 @@ static bool moduleRun() { return false; }
 static void moduleInfo() {}
 #endif
 
+// The press that ended deep sleep may still be held when the loop starts: letting go must do nothing else.
+static bool bootWoke = false, pwrWoke = false;
+
 // A press must read as pressed for 50 ms, so a blip on the pin can't wake the remote or do anything.
 static bool steadyPress(bool boot) {
   for (int i = 0; i < 5; ++i) {
@@ -2715,10 +2721,11 @@ static void pollBootButton() {
   static uint32_t downMs = 0;
   const bool pressed = digitalRead(BOOT_BTN) == LOW;
   const uint32_t now = millis();
+  if (!pressed) bootWoke = false;
   if (pressed && !down && now - downMs > 40) {
     if (!steadyPress(true)) return;
     down = true; held = false; downMs = now;
-    wakeOnly = wakeFromInput(true);
+    wakeOnly = wakeFromInput(true) || bootWoke;
   } else if (pressed && down && !held &&
              now - downMs >= (screen == SCR_ABOUT && !screenLocked ? ABOUT_HOLD_MS : HOLD_MS)) {
     held = true;                              // hold: Settings, or back to main (also right after waking)
@@ -2749,11 +2756,12 @@ static void pollPwrButton() {
   if (now - lastPoll < 25) return;
   lastPoll = now;
   const bool pressed = pwrPressed();
+  if (!pressed) pwrWoke = false;
   if (pressed && !down) {
     if (!steadyPress(false)) return;
     down = true; downMs = now;
     wasLocked = screenLocked; wasState = pstate;   // to put back if the power off is let go
-    wakeOnly = wakeFromInput(true);
+    wakeOnly = wakeFromInput(true) || pwrWoke;
   } else if (pressed && down && now - downMs >= 1000 && screen != SCR_POWEROFF) {
     if (pstate != PS_ACTIVE) setPowerState(PS_ACTIVE);
     screenLocked = false; blindY = 0;         // show the power off screen (lock put back on release)
@@ -3301,7 +3309,10 @@ static void quietIdleChips() {
 
 // --------------------------------- Setup -----------------------------------
 void setup() {
-  const bool fromSleep = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0;
+  const esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
+  const bool fromSleep = wakeCause == ESP_SLEEP_WAKEUP_EXT0 || wakeCause == ESP_SLEEP_WAKEUP_EXT1;
+  bootWoke = wakeCause == ESP_SLEEP_WAKEUP_EXT0;
+  pwrWoke = wakeCause == ESP_SLEEP_WAKEUP_EXT1;
   Serial.setTxBufferSize(4096);   // room for the start-up log, since prints never wait
   Serial.setRxBufferSize(17 * 1024);   // SKIDFX_BUTTONS sends up to 16 KB in one go; a full queue drops bytes
   Serial.begin(115200);
