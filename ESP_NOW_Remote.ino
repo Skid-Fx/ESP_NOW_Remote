@@ -139,9 +139,10 @@ struct BoardPins {
   const char *hardware;          // id for updates (file name) and SkidFx Studio
   int8_t lcdRst, touchRst;
   int8_t pwrBtn;                 // high while PWR is pressed; -1 = read through the IO expander
+  float btnDeg;                  // PWR sits this far above 3 o'clock, BOOT the same below
 };
-static constexpr BoardPins BOARD_175  = {"A175", 39, 40, -1};   // 1.75 and 1.75-G (GPS)
-static constexpr BoardPins BOARD_175C = {"A175C", 1, 2, 3};          // 1.75C
+static constexpr BoardPins BOARD_175  = {"A175", 39, 40, -1, 34.0f};   // 1.75 and 1.75-G (GPS)
+static constexpr BoardPins BOARD_175C = {"A175C", 1, 2, 3, 39.0f};          // 1.75C
 static const BoardPins *board = &BOARD_175;
 static constexpr uint8_t EXPANDER_ADDR = 0x20;      // TCA9554 (1.75 / 1.75-G only)
 static constexpr uint8_t EXPANDER_PWR_BIT = 4;      // P4 = SYS_OUT, high while PWR pressed
@@ -342,12 +343,10 @@ static void drawLogo(int cx, int cy) {
 // Text is rendered once into a small canvas, then bent along the screen edge
 // and cached as (pixel, alpha) pairs. Angles: 0 = 3 o'clock, 90 = 6 o'clock,
 // -30 = 2 o'clock, +30 = 4 o'clock (screen y points down).
-// Positions measured from the case photo: PWR at 2 o'clock, BOOT at 4.
+// Button positions differ per board (BoardPins.btnDeg).
 static constexpr float LABEL_R = 226.0f;          // label centre line; caps span 219.5-232.5
-static constexpr float GEAR_R = 222.0f;           // gear centre (its teeth reach 10 px out)
 static constexpr float BRAND_DEG = 90.0f;         // "SkidFx", bottom centre
-static constexpr float PWR_LABEL_DEG = -34.0f;    // "ON/OFF": the "/" sits on the PWR button
-static constexpr float BOOT_LABEL_DEG = 34.0f;    // gear, mirrored by the same amount
+// "ON/OFF" (PWR) and "MENU" (BOOT) are centred on their buttons, at -/+ board->btnDeg.
 struct BrandPx { int32_t idx; uint8_t a; };
 static std::vector<BrandPx> brandPx;
 
@@ -394,32 +393,16 @@ static void buildArcText(const char *txt, float centerDeg) {
     }
 }
 
-static size_t pwrLabelFrom = 0;   // brandPx index where "ON/OFF" starts
 static void buildBrandArc() {
   brandPx.clear();
   buildArcText("SkidFx", BRAND_DEG);
-  pwrLabelFrom = brandPx.size();
-  buildArcText("ON/OFF", PWR_LABEL_DEG);
-}
-
-// Small gear drawn in code (easy to replace later): ring, hub hole, 8 teeth.
-static void drawGear(float cx, float cy, uint16_t c) {
-  for (int i = 0; i < 8; ++i) {
-    const float a = i * (PI / 4);
-    aaDisc(cx + 8.0f * cosf(a), cy + 8.0f * sinf(a), 2.2f, c);
-  }
-  aaRing(cx, cy, 7.0f, 3.2f, c);
-}
-
-static void drawBrandText() {
-  uint16_t *f = gfx->getFramebuffer();
-  for (auto &p : brandPx) f[p.idx] = blend565(f[p.idx], BRAND_C, p.a / 255.0f);
+  buildArcText("ON/OFF", -board->btnDeg);
+  buildArcText("MENU", board->btnDeg);
 }
 
 static void drawBrandArc() {
-  drawBrandText();
-  const float g = BOOT_LABEL_DEG * DEG_TO_RAD;
-  drawGear(CX + GEAR_R * cosf(g), CY + GEAR_R * sinf(g), BRAND_C);
+  uint16_t *f = gfx->getFramebuffer();
+  for (auto &p : brandPx) f[p.idx] = blend565(f[p.idx], BRAND_C, p.a / 255.0f);
 }
 
 // --------------------------------- State -----------------------------------
@@ -772,8 +755,8 @@ static void tilePos(int i, float &x, float &y) {
 }
 
 static void drawBolt(int x, int y, uint16_t c) {
-  gfx->fillTriangle(x + 4, y, x, y + 9, x + 5, y + 9, c);
-  gfx->fillTriangle(x + 5, y + 7, x + 2, y + 18, x + 9, y + 7, c);
+  gfx->fillTriangle(x + 6, y, x, y + 14, x + 8, y + 14, c);
+  gfx->fillTriangle(x + 8, y + 11, x + 3, y + 28, x + 14, y + 11, c);
 }
 
 // Tile colour: the first colour word in the preset name (BLUE -> blue,
@@ -979,20 +962,19 @@ static void drawMain() {
     } else snprintf(b, sizeof(b), "USB");
     if (!onUsb && batteryPct >= 0 && batteryPct < 10) snprintf(b, sizeof(b), "Low %d%%", batteryPct);
     // Battery icon (fill = charge level, bolt while charging), then the text.
-    const int bw = 24, bh = 12, gap = 6;
-    const uint16_t w = textWidth(b, &FreeSansBold9pt7b);
-    const int total = bw + 3 + gap + w;
-    const int bx = CX - total / 2, by = CY + 30 - bh / 2;
-    gfx->drawRoundRect(bx, by, bw, bh, 3, c);
-    gfx->fillRect(bx + bw, by + 3, 3, bh - 6, c);                 // terminal nub
+    const int bw = 40, bh = 20, nub = 4, gap = 7, cy = CY + 34;
+    const GFXfont *font = &FreeSansBold12pt7b;
+    if (bw + nub + gap + textWidth(b, font) > 144) font = &FreeSansBold9pt7b;   // "Charged": keep clear of the ring
+    const int w = textWidth(b, font);
+    const int bx = CX - (bw + nub + gap + w) / 2, by = cy - bh / 2;
+    gfx->drawRoundRect(bx, by, bw, bh, 4, c);
+    gfx->drawRoundRect(bx + 1, by + 1, bw - 2, bh - 2, 3, c);
+    gfx->fillRect(bx + bw, by + 5, nub, bh - 10, c);              // terminal nub
     const int pct = batteryPct >= 0 ? batteryPct : (onUsb ? 100 : 0);
-    const int fw = (bw - 4) * constrain(pct, 0, 100) / 100;
-    if (fw > 0) gfx->fillRect(bx + 2, by + 2, max(fw, 2), bh - 4, c);
-    if (onUsb && charging && !chargeDone) {
-      gfx->fillRect(bx + 2, by + 2, bw - 4, bh - 4, BLACK);
-      drawBolt(bx + bw / 2 - 5, by - 3, c);
-    }
-    drawLine(b, bx + bw + 3 + gap + w / 2, CY + 30, c, 150, &FreeSansBold9pt7b);
+    const int fw = (bw - 8) * constrain(pct, 0, 100) / 100;
+    if (onUsb && charging && !chargeDone) drawBolt(bx + bw / 2 - 7, by - 4, c);
+    else if (fw > 0) gfx->fillRect(bx + 4, by + 4, max(fw, 2), bh - 8, c);
+    drawLine(b, bx + bw + nub + gap + w / 2, cy, c, 150, font);
   }
 
   // Page dots (or "2/9" when there are many pages).
@@ -1005,7 +987,7 @@ static void drawMain() {
     drawLine(t, CX, CY + 58, GREY, 80, &FreeSansBold9pt7b);
   }
   if (blindY > 0) drawBlind(blindY);
-  drawBrandArc();                               // edge labels (ON/OFF, gear, SkidFx) stay on top of the blind
+  drawBrandArc();                               // edge labels (ON/OFF, MENU, SkidFx) stay on top of the blind
   presentFrame();
 }
 
