@@ -588,7 +588,7 @@ static uint8_t audioOff = 0;                               // 1 = speaker chip, 
 static uint8_t railsDc = 0, railsLdo = 0, railsLdo2 = 0;   // AXP2101 outputs found on at start-up
 
 // what: R = start-up (info = reset reason, wake cause in the high half), O = screen off, S = deep sleep, B = BOOT woke
-// the screen, P = PWR woke the screen, U = USB plugged in while the screen was off.
+// the screen, P = PWR woke the screen, U / X = USB plugged in / unplugged.
 static void notePower(char what, uint8_t info) {
   if (powerLog.magic != POWER_LOG_MAGIC) { memset(&powerLog, 0, sizeof(powerLog)); powerLog.magic = POWER_LOG_MAGIC; }
   powerLog.ev[powerLog.count++ % POWER_LOG_N] =
@@ -604,7 +604,7 @@ static void printPowerLog() {
   for (uint32_t i = powerLog.count > POWER_LOG_N ? powerLog.count - POWER_LOG_N : 0; i < powerLog.count; ++i) {
     const PowerEvent &e = powerLog.ev[i % POWER_LOG_N];
     const char *w = e.what == 'R' ? "start-up, reason" : e.what == 'O' ? "screen off" : e.what == 'S' ? "deep sleep"
-                  : e.what == 'B' ? "woke by BOOT" : e.what == 'P' ? "woke by PWR" : "USB plugged in";
+                  : e.what == 'B' ? "woke by BOOT" : e.what == 'P' ? "woke by PWR" : e.what == 'U' ? "USB plugged in" : "USB unplugged";
     Log.printf("  %lu s ago, %u mV: %s", (unsigned long)(now - e.t), e.mv, w);
     if (e.what == 'R') Log.printf(" %u, wake cause %u", e.info & 15, e.info >> 4);   // cause 2 = BOOT, 3 = PWR, 4 = timer
     Log.println();
@@ -3431,12 +3431,27 @@ void loop() {
   pollSerial();
 
   const uint32_t now = millis();
-  static uint32_t lastBatt = 0;
-  if (now - lastBatt > 10000) {
+  static uint32_t lastBatt = 0, lastCable = 0;
+  static bool wasUsb = onUsb;
+  // Cable in or out: twice a second, and before every nap (USB stops during a nap,
+  // so a computer could not connect).
+  bool cableMoved = false;
+  if (pmuReady && !simBattery && (pstate == PS_OFF || now - lastCable >= 500)) {
+    lastCable = now;
+    cableMoved = pmu.isVbusIn() != onUsb;
+  }
+  if (cableMoved || now - lastBatt > 10000) {
     lastBatt = now;
     const int oldPct = batteryPct; const bool oldUsb = onUsb, oldChg = charging, oldDone = chargeDone;
     readBattery();
     if (oldPct != batteryPct || oldUsb != onUsb || oldChg != charging || oldDone != chargeDone) uiDirty = true;
+  }
+  if (onUsb != wasUsb) {                      // screen on at full brightness, idle time starts over
+    wasUsb = onUsb;
+    notePower(onUsb ? 'U' : 'X', 0);
+    lastBatt = now - 8000;                    // the charger needs a moment: read it again in 2 s
+    lastInputMs = now;
+    setPowerState(PS_ACTIVE);
   }
 
   // Power state machine.
@@ -3479,11 +3494,6 @@ void loop() {
       getCpuFrequencyMhz() != CPU_IDLE_MHZ)
     setCpuFrequencyMhz(CPU_IDLE_MHZ);
 
-  // USB stops during a nap: look for a cable before each one, so a computer can connect.
-  if (pstate == PS_OFF && !onUsb && !simBattery && pmuReady && pmu.isVbusIn()) {
-    readBattery();
-    notePower('U', 0);
-  }
   if (pstate == PS_OFF && !onUsb && !fingerDown) lightNap();
   else delay(pstate == PS_ACTIVE ? 2 : 20);
 }
