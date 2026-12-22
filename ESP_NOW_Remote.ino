@@ -587,7 +587,7 @@ static RTC_NOINIT_ATTR struct {
 static uint8_t audioOff = 0;                               // 1 = speaker chip, 2 = mic chip shut down
 static uint8_t railsDc = 0, railsLdo = 0, railsLdo2 = 0;   // AXP2101 outputs found on at start-up
 
-// what: R = start-up (info = reset reason), O = screen off, S = deep sleep, B = BOOT woke
+// what: R = start-up (info = reset reason, wake cause in the high half), O = screen off, S = deep sleep, B = BOOT woke
 // the screen, P = PWR woke the screen, U = USB plugged in while the screen was off.
 static void notePower(char what, uint8_t info) {
   if (powerLog.magic != POWER_LOG_MAGIC) { memset(&powerLog, 0, sizeof(powerLog)); powerLog.magic = POWER_LOG_MAGIC; }
@@ -606,7 +606,7 @@ static void printPowerLog() {
     const char *w = e.what == 'R' ? "start-up, reason" : e.what == 'O' ? "screen off" : e.what == 'S' ? "deep sleep"
                   : e.what == 'B' ? "woke by BOOT" : e.what == 'P' ? "woke by PWR" : "USB plugged in";
     Log.printf("  %lu s ago, %u mV: %s", (unsigned long)(now - e.t), e.mv, w);
-    if (e.what == 'R') Log.printf(" %u", e.info);
+    if (e.what == 'R') Log.printf(" %u, wake cause %u", e.info & 15, e.info >> 4);   // cause 2 = BOOT, 4 = timer
     Log.println();
   }
 }
@@ -2228,6 +2228,7 @@ static void goDeepSleep() {
   holdResets(true);
   rtc_gpio_pullup_en(GPIO_NUM_0);
   rtc_gpio_pulldown_dis(GPIO_NUM_0);
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);   // lightNap()'s 250 ms timer would end this sleep too
   esp_sleep_enable_ext0_wakeup(GPIO_NUM_0, 0);
   esp_deep_sleep_start();
 }
@@ -3361,7 +3362,7 @@ void setup() {
     pmu.setPowerKeyPressOffTime(XPOWERS_POWEROFF_4S);
     pmu.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);   // its alert pin is not read; held low it wastes current
     pmu.clearIrqStatus();
-    notePower('R', (uint8_t)esp_reset_reason());
+    notePower('R', (uint8_t)(esp_reset_reason() | esp_sleep_get_wakeup_cause() << 4));
     readBattery();
   }
   Wire.setClock(400000);
