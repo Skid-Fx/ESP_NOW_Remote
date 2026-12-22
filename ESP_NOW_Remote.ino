@@ -575,6 +575,42 @@ static bool onUsb = false, charging = false, chargeDone = false;
 // meter. Survives deep sleep; a power cycle clears it.
 static RTC_DATA_ATTR bool simBattery = false;
 
+// Power log, printed by "i": what woke or restarted the remote, and what sleep costs.
+// Kept through deep sleep and restarts, lost when the power is cut.
+struct PowerEvent { uint32_t t; uint16_t mv; char what; uint8_t info; };
+static constexpr uint32_t POWER_LOG_MAGIC = 0x504C4F31;
+static constexpr int POWER_LOG_N = 16;
+static RTC_NOINIT_ATTR struct {
+  uint32_t magic, count, pwrBlips, bootBlips;
+  PowerEvent ev[POWER_LOG_N];
+} powerLog;
+static uint8_t audioOff = 0;                               // 1 = speaker chip, 2 = mic chip shut down
+static uint8_t railsDc = 0, railsLdo = 0, railsLdo2 = 0;   // AXP2101 outputs found on at start-up
+
+// what: R = start-up (info = reset reason), O = screen off, S = deep sleep, B = BOOT woke
+// the screen, P = PWR woke the screen, U = USB plugged in while the screen was off.
+static void notePower(char what, uint8_t info) {
+  if (powerLog.magic != POWER_LOG_MAGIC) { memset(&powerLog, 0, sizeof(powerLog)); powerLog.magic = POWER_LOG_MAGIC; }
+  powerLog.ev[powerLog.count++ % POWER_LOG_N] =
+      {(uint32_t)time(nullptr), (uint16_t)(pmuReady ? pmu.getBattVoltage() : 0), what, info};
+}
+
+static void printPowerLog() {
+  Log.printf("Power outputs at start: DC %02x, LDO %02x %02x; audio off %u\n", railsDc, railsLdo, railsLdo2, audioOff);
+  if (powerLog.magic != POWER_LOG_MAGIC) return;
+  Log.printf("Button blips ignored: PWR %lu, BOOT %lu\nPower log:\n",
+             (unsigned long)powerLog.pwrBlips, (unsigned long)powerLog.bootBlips);
+  const uint32_t now = time(nullptr);
+  for (uint32_t i = powerLog.count > POWER_LOG_N ? powerLog.count - POWER_LOG_N : 0; i < powerLog.count; ++i) {
+    const PowerEvent &e = powerLog.ev[i % POWER_LOG_N];
+    const char *w = e.what == 'R' ? "start-up, reason" : e.what == 'O' ? "screen off" : e.what == 'S' ? "deep sleep"
+                  : e.what == 'B' ? "woke by BOOT" : e.what == 'P' ? "woke by PWR" : "USB plugged in";
+    Log.printf("  %lu s ago, %u mV: %s", (unsigned long)(now - e.t), e.mv, w);
+    if (e.what == 'R') Log.printf(" %u", e.info);
+    Log.println();
+  }
+}
+
 static void readBattery() {
   if (!pmuReady) return;
   onUsb = pmu.isVbusIn() && !simBattery;
@@ -2133,6 +2169,7 @@ static void printInfo() {
   Log.printf("Battery %d%%, USB %d, charging %d, done %d, usb rescues %lu\n", batteryPct, onUsb, charging, chargeDone,
              (unsigned long)usbRescues);
   if (pmuReady) Log.printf("Battery %u mV, charger state %d\n", pmu.getBattVoltage(), (int)pmu.getChargerStatus());
+  printPowerLog();
   Log.printf("Internal RAM free %u, lowest %u; last restart reason %d\n",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
              (int)esp_reset_reason());
@@ -2157,9 +2194,24 @@ static void setPowerState(PowerState s) {
     setCpuFrequencyMhz(CPU_IDLE_MHZ);
     panel->setBrightness(0);
     panel->displayOff();
+    notePower('O', 0);
     if (screen != SCR_MAIN) { screen = SCR_MAIN; uiDirty = true; }
   }
   pstate = s;
+}
+
+// Display and touch reset stay high in deep sleep; loose, they could restart the chips.
+// Only pins that can hold through deep sleep: the 1.75C's (the 1.75's are not RTC pins).
+static void holdResets(bool on) {
+  for (const int8_t pin : {board->lcdRst, board->touchRst}) {
+    const gpio_num_t g = (gpio_num_t)pin;
+    if (!rtc_gpio_is_valid_gpio(g)) continue;
+    if (on) {
+      gpio_set_level(g, 1);
+      gpio_set_direction(g, GPIO_MODE_OUTPUT);   // the touch driver lets go of its reset when it sleeps
+      gpio_hold_en(g);
+    } else gpio_hold_dis(g);
+  }
 }
 
 static void goDeepSleep() {
@@ -2171,7 +2223,9 @@ static void goDeepSleep() {
   lcdBus->beginWrite(); lcdBus->writeC8D8(0x4F, 0x01); lcdBus->endWrite();   // CO5300 deep standby (left by reset at wake)
   touchSleep();
   if (imuReady) imu.powerDown();
+  notePower('S', 0);
   while (digitalRead(BOOT_BTN) == LOW) delay(10);
+  holdResets(true);
   rtc_gpio_pullup_en(GPIO_NUM_0);
   rtc_gpio_pulldown_dis(GPIO_NUM_0);
   esp_sleep_enable_ext0_wakeup(GPIO_NUM_0, 0);
@@ -2643,12 +2697,25 @@ static bool moduleRun() { return false; }
 static void moduleInfo() {}
 #endif
 
+// A press must read as pressed for 50 ms, so a blip on the pin can't wake the remote or do anything.
+static bool steadyPress(bool boot) {
+  for (int i = 0; i < 5; ++i) {
+    delay(10);
+    if (boot ? digitalRead(BOOT_BTN) == LOW : pwrPressed()) continue;
+    if (powerLog.magic == POWER_LOG_MAGIC) ++(boot ? powerLog.bootBlips : powerLog.pwrBlips);
+    return false;
+  }
+  if (pstate == PS_OFF) notePower(boot ? 'B' : 'P', 0);
+  return true;
+}
+
 static void pollBootButton() {
   static bool down = false, held = false, wakeOnly = false;
   static uint32_t downMs = 0;
   const bool pressed = digitalRead(BOOT_BTN) == LOW;
   const uint32_t now = millis();
   if (pressed && !down && now - downMs > 40) {
+    if (!steadyPress(true)) return;
     down = true; held = false; downMs = now;
     wakeOnly = wakeFromInput(true);
   } else if (pressed && down && !held &&
@@ -2682,6 +2749,7 @@ static void pollPwrButton() {
   lastPoll = now;
   const bool pressed = pwrPressed();
   if (pressed && !down) {
+    if (!steadyPress(false)) return;
     down = true; downMs = now;
     wasLocked = screenLocked; wasState = pstate;   // to put back if the power off is let go
     wakeOnly = wakeFromInput(true);
@@ -3112,11 +3180,19 @@ static void pollSerial() {
 
 // ---------------------------- Power trimming -------------------------------
 // The AXP2101 ships with DCDC1 (3.3 V main rail) and ALDO1 on; every other
-// output is already off. ALDO1 is not on the schematic but the touch chip
+// output is not connected and switched off here if it is on. ALDO1 is not on the schematic but the touch chip
 // fails without it (tested), so both stay on. An earlier build switched
 // ALDO1 off, and the AXP2101 remembers that while it has power, so turn it
 // back on explicitly.
 static void trimPmuRails() {
+  const int dc = i2cRead8(AXP2101_SLAVE_ADDRESS, 0x80), ldo = i2cRead8(AXP2101_SLAVE_ADDRESS, 0x90),
+            ldo2 = i2cRead8(AXP2101_SLAVE_ADDRESS, 0x91);
+  if (dc >= 0 && ldo >= 0 && ldo2 >= 0) {
+    railsDc = dc; railsLdo = ldo; railsLdo2 = ldo2;
+    if ((dc & 0x01) && (dc & 0x1E)) i2cWrite8(AXP2101_SLAVE_ADDRESS, 0x80, dc & ~0x1E);   // DCDC2-5
+    if (ldo & 0xFE) i2cWrite8(AXP2101_SLAVE_ADDRESS, 0x90, ldo & 0x01);                   // all but ALDO1
+    if (ldo2 & 0x01) i2cWrite8(AXP2101_SLAVE_ADDRESS, 0x91, ldo2 & ~0x01);                // DLDO2
+  }
   if (!pmu.isEnableALDO1()) { pmu.enableALDO1(); delay(20); Log.println("ALDO1 restored"); }
 }
 
@@ -3206,8 +3282,16 @@ static void quietIdleChips() {
   if (c2 >= 0) i2cWrite8(0x51, 0x01, c2 | 0x07);
   // Speaker amp: PA_CTRL low = amp off (also pulled low on the board).
   pinMode(46, OUTPUT); digitalWrite(46, LOW);
-  // The codec (ES8311) and mic ADC (ES7210) are never clocked or set up,
-  // which leaves them in their power-on idle state.
+  // Audio chips, never used: Espressif's suspend / stop sequences (esp_codec_dev).
+  static const uint8_t DAC_OFF[][2] = {{0x32, 0x00}, {0x17, 0x00}, {0x0E, 0xFF}, {0x12, 0x02}, {0x14, 0x00},
+                                       {0x0D, 0xFA}, {0x15, 0x00}, {0x02, 0x10}, {0x00, 0x00}, {0x00, 0x1F},
+                                       {0x01, 0x30}, {0x01, 0x00}, {0x45, 0x00}, {0x0D, 0xFC}, {0x02, 0x00}};
+  static const uint8_t MIC_OFF[][2] = {{0x47, 0xFF}, {0x48, 0xFF}, {0x49, 0xFF}, {0x4A, 0xFF}, {0x4B, 0xFF},
+                                       {0x4C, 0xFF}, {0x40, 0xC0}, {0x01, 0x7F}, {0x06, 0x07}};
+  bool dacOff = true, micOff = true;
+  for (auto &w : DAC_OFF) dacOff = dacOff && i2cWrite8(0x18, w[0], w[1]);   // ES8311
+  for (auto &w : MIC_OFF) micOff = micOff && i2cWrite8(0x40, w[0], w[1]);   // ES7210
+  audioOff = (dacOff ? 1 : 0) | (micOff ? 2 : 0);
   // GPS module (-G board only): put it in Backup (RTC) mode. It stays there
   // until the board loses power, so later boots find nothing at 0x50.
   gpsToBackup();
@@ -3234,6 +3318,7 @@ void setup() {
   Wire.begin(I2C_SDA, I2C_SCL);
   Wire.setClock(400000);
   detectBoard();
+  holdResets(false);
   panel = new Arduino_CO5300(lcdBus, board->lcdRst, 0, SCREEN, SCREEN, 6, 0, 0, 0);
   if (!panel->begin()) { Log.println("ERROR: CO5300 init failed"); return; }
   panel->setBrightness(0);
@@ -3274,6 +3359,9 @@ void setup() {
     pmu.disableTemperatureMeasure();
     pmu.disableTSPinMeasure();
     pmu.setPowerKeyPressOffTime(XPOWERS_POWEROFF_4S);
+    pmu.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);   // its alert pin is not read; held low it wastes current
+    pmu.clearIrqStatus();
+    notePower('R', (uint8_t)esp_reset_reason());
     readBattery();
   }
   Wire.setClock(400000);
@@ -3379,6 +3467,11 @@ void loop() {
       getCpuFrequencyMhz() != CPU_IDLE_MHZ)
     setCpuFrequencyMhz(CPU_IDLE_MHZ);
 
+  // USB stops during a nap: look for a cable before each one, so a computer can connect.
+  if (pstate == PS_OFF && !onUsb && !simBattery && pmuReady && pmu.isVbusIn()) {
+    readBattery();
+    notePower('U', 0);
+  }
   if (pstate == PS_OFF && !onUsb && !fingerDown) lightNap();
   else delay(pstate == PS_ACTIVE ? 2 : 20);
 }
