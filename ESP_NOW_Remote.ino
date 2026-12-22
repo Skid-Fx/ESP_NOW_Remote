@@ -346,7 +346,11 @@ static void drawLogo(int cx, int cy) {
 // Button positions differ per board (BoardPins.btnDeg).
 static constexpr float LABEL_R = 226.0f;          // label centre line; caps span 219.5-232.5
 static constexpr float BRAND_DEG = 90.0f;         // "SkidFx", bottom centre
-// "ON/OFF" (PWR) and "MENU" (BOOT) are centred on their buttons, at -/+ board->btnDeg.
+// PWR and BOOT: a short line along the edge at the button (-/+ board->btnDeg), with
+// "ON/OFF" / "MENU" beside it, on the 3 o'clock side, clear of effect buttons 2 and 4.
+static constexpr float MARK_R = 230.5f;           // centre line of the edge line, 3 px thick
+static constexpr float MARK_HALF_DEG = 4.0f;
+static constexpr float MARK_GAP_DEG = 1.5f;       // between the line and the word
 struct BrandPx { int32_t idx; uint8_t a; };
 static std::vector<BrandPx> brandPx;
 
@@ -393,11 +397,27 @@ static void buildArcText(const char *txt, float centerDeg) {
     }
 }
 
+// The edge line at a side button and its word; side -1 = PWR (upper), +1 = BOOT (lower).
+static void buildButtonLabel(const char *txt, int side) {
+  const float c = side * board->btnDeg * DEG_TO_RAD, half = MARK_HALF_DEG * DEG_TO_RAD;
+  for (int y = 0; y < SCREEN; ++y)
+    for (int x = CX; x < SCREEN; ++x) {
+      const float dx = x - CX, dy = y - CY;
+      const float r = sqrtf(dx * dx + dy * dy);
+      if (fabsf(r - MARK_R) > 3) continue;
+      const float past = max(0.0f, fabsf(atan2f(dy, dx) - c) - half) * MARK_R;   // beyond the line's end
+      const float v = 2.0f - hypotf(r - MARK_R, past);   // 1.5 px radius, soft edge, round ends
+      if (v > 0.03f) brandPx.push_back({y * SCREEN + x, (uint8_t)(min(1.0f, v) * 255)});
+    }
+  const float wordHalf = textWidth(txt, &FreeSansBold9pt7b) / 2.0f / LABEL_R * RAD_TO_DEG;
+  buildArcText(txt, side * (board->btnDeg - MARK_HALF_DEG - MARK_GAP_DEG - wordHalf));
+}
+
 static void buildBrandArc() {
   brandPx.clear();
   buildArcText("SkidFx", BRAND_DEG);
-  buildArcText("ON/OFF", -board->btnDeg);
-  buildArcText("MENU", board->btnDeg);
+  buildButtonLabel("ON/OFF", -1);
+  buildButtonLabel("MENU", 1);
 }
 
 static void drawBrandArc() {
@@ -2111,6 +2131,7 @@ static void printInfo() {
                 synced ? "synced" : "generic");
   Log.printf("Battery %d%%, USB %d, charging %d, done %d, usb rescues %lu\n", batteryPct, onUsb, charging, chargeDone,
              (unsigned long)usbRescues);
+  if (pmuReady) Log.printf("Battery %u mV, charger state %d\n", pmu.getBattVoltage(), (int)pmu.getChargerStatus());
   Log.printf("Internal RAM free %u, lowest %u; last restart reason %d\n",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
              (int)esp_reset_reason());
