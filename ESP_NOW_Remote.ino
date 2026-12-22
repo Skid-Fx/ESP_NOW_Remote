@@ -344,7 +344,8 @@ static void drawLogo(int cx, int cy) {
 // and cached as (pixel, alpha) pairs. Angles: 0 = 3 o'clock, 90 = 6 o'clock,
 // -30 = 2 o'clock, +30 = 4 o'clock (screen y points down).
 // Button positions differ per board (BoardPins.btnDeg).
-static constexpr float LABEL_R = 226.0f;          // label centre line; caps span 219.5-232.5
+static constexpr float BRAND_R = 226.0f;          // "SkidFx" centre line; caps span 219.5-232.5
+static constexpr float LABEL_R = 224.0f;          // "ON/OFF" and "MENU": 2 px further in, clear of the edge
 static constexpr float BRAND_DEG = 90.0f;         // "SkidFx", bottom centre
 // PWR and BOOT: a short line along the edge at the button (-/+ board->btnDeg), with
 // "ON/OFF" / "MENU" beside it, on the 3 o'clock side, clear of effect buttons 2 and 4.
@@ -356,7 +357,7 @@ static std::vector<BrandPx> brandPx;
 
 // Lower half: letter tops point to the centre and the text reads left to
 // right along the bottom. Upper half: letter tops point to the edge.
-static void buildArcText(const char *txt, float centerDeg) {
+static void buildArcText(const char *txt, float centerDeg, float labelR) {
   const int TH = 20;
   int16_t bx, by; uint16_t bw, bh;
   gfx->setFont(&FreeSansBold9pt7b);
@@ -374,8 +375,8 @@ static void buildArcText(const char *txt, float centerDeg) {
   const uint16_t *src = tmp.getFramebuffer();
   const float c = centerDeg * DEG_TO_RAD;
   const bool lower = sinf(c) >= 0;
-  const float rTop = LABEL_R - TH / 2.0f;
-  const float halfSpan = (TW / 2.0f + 2) / LABEL_R;
+  const float rTop = labelR - TH / 2.0f;
+  const float halfSpan = (TW / 2.0f + 2) / labelR;
   for (int y = 0; y < SCREEN; ++y)
     for (int x = 0; x < SCREEN; ++x) {
       const float dx = x - CX, dy = y - CY;
@@ -385,7 +386,7 @@ static void buildArcText(const char *txt, float centerDeg) {
       while (d > PI) d -= TWO_PI;
       while (d < -PI) d += TWO_PI;
       if (fabsf(d) > halfSpan) continue;
-      const float sx = TW / 2.0f + (lower ? -d : d) * LABEL_R;
+      const float sx = TW / 2.0f + (lower ? -d : d) * labelR;
       const float sy = lower ? r - rTop : rTop + TH - r;
       if (sx < 0 || sx >= TW - 1 || sy < 0 || sy >= TH - 1) continue;
       const int ix = (int)sx, iy = (int)sy;
@@ -410,12 +411,12 @@ static void buildButtonLabel(const char *txt, int side) {
       if (v > 0.03f) brandPx.push_back({y * SCREEN + x, (uint8_t)(min(1.0f, v) * 255)});
     }
   const float wordHalf = textWidth(txt, &FreeSansBold9pt7b) / 2.0f / LABEL_R * RAD_TO_DEG;
-  buildArcText(txt, side * (board->btnDeg - MARK_HALF_DEG - MARK_GAP_DEG - wordHalf));
+  buildArcText(txt, side * (board->btnDeg - MARK_HALF_DEG - MARK_GAP_DEG - wordHalf), LABEL_R);
 }
 
 static void buildBrandArc() {
   brandPx.clear();
-  buildArcText("SkidFx", BRAND_DEG);
+  buildArcText("SkidFx", BRAND_DEG, BRAND_R);
   buildButtonLabel("ON/OFF", -1);
   buildButtonLabel("MENU", 1);
 }
