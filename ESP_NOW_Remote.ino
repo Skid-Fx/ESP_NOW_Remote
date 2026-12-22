@@ -53,6 +53,7 @@
 #include <esp_task_wdt.h>
 #include <driver/rtc_io.h>
 #include <esp_heap_caps.h>
+#include <esp_flash.h>
 #if ARDUINO_USB_MODE == 1
 #include "hal/usb_serial_jtag_ll.h"
 #define USB_RX_GUARD 1   // built-in USB serial: watch for a stalled receive
@@ -86,11 +87,10 @@ class QuietLog : public Print {
 static QuietLog Log;
 
 // ============================ USER CONFIG ==================================
-static const char *FW_VERSION = "1.2.1";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
-// SkidFx firmware updater identity (protocol 1, same as RevLink). The C model
-// with built-in battery gets its own hardware id when its build exists.
+static const char *FW_VERSION = "1.3.0";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
+// SkidFx firmware updater identity (protocol 1, same as RevLink). The hardware
+// id is board->hardware, found at start-up: one build runs on every board.
 static const char *PRODUCT_NAME = "Remote";
-static const char *PRODUCT_HARDWARE = "A175";   // Waveshare 1.75" AMOLED board
 static constexpr uint32_t UPDATE_HOLD_MS = 30000;   // "Updating" screen timeout
 static const char *DEFAULT_WLED_PASS = "wled1234";   // WLED's factory AP password
 static constexpr uint8_t DEFAULT_CHANNEL = 1;
@@ -130,17 +130,24 @@ static constexpr uint8_t REMOTE_JSON_VER = 3;   // bump when the code scheme cha
 #define LCD_D1     5
 #define LCD_D2     6
 #define LCD_D3     7
-#define LCD_RST   39
 #define I2C_SDA   15
 #define I2C_SCL   14
-#define TOUCH_RST 40
 #define TOUCH_IRQ 11
 #define BOOT_BTN   0
-static constexpr uint8_t EXPANDER_ADDR = 0x20;      // TCA9554
+// Pins that differ between the two boards; detectBoard() picks one at start-up.
+struct BoardPins {
+  const char *hardware;          // id for updates (file name) and SkidFx Studio
+  int8_t lcdRst, touchRst;
+  int8_t pwrBtn;                 // high while PWR is pressed; -1 = read through the IO expander
+};
+static constexpr BoardPins BOARD_175  = {"A175", 39, 40, -1};   // 1.75 and 1.75-G (GPS)
+static constexpr BoardPins BOARD_175C = {"A175C", 1, 2, 3};          // 1.75C
+static const BoardPins *board = &BOARD_175;
+static constexpr uint8_t EXPANDER_ADDR = 0x20;      // TCA9554 (1.75 / 1.75-G only)
 static constexpr uint8_t EXPANDER_PWR_BIT = 4;      // P4 = SYS_OUT, high while PWR pressed
 
 Arduino_DataBus *lcdBus = new Arduino_ESP32QSPI(LCD_CS, LCD_SCK, LCD_D0, LCD_D1, LCD_D2, LCD_D3);
-Arduino_CO5300 *panel = new Arduino_CO5300(lcdBus, LCD_RST, 0, SCREEN, SCREEN, 6, 0, 0, 0);
+Arduino_CO5300 *panel = nullptr;   // made in setup() once the board is known
 
 // Canvas whose framebuffer lives in PSRAM.
 class PsramCanvas : public Arduino_Canvas {
@@ -580,7 +587,20 @@ static int readExpander() {
   return Wire.read();
 }
 
+// The 1.75 and 1.75-G carry an IO expander that the 1.75C does not have. Asked
+// before any reset pin is driven: on the other board those pins are SD or test pads.
+static void detectBoard() {
+  bool expander = false;
+  for (int i = 0; i < 5 && !expander; ++i) {
+    if (i) delay(10);
+    expander = readExpander() >= 0;
+  }
+  board = expander ? &BOARD_175 : &BOARD_175C;
+  if (board->pwrBtn >= 0) pinMode(board->pwrBtn, INPUT);   // pulled up on the board
+}
+
 static bool pwrPressed() {
+  if (board->pwrBtn >= 0) return digitalRead(board->pwrBtn) == HIGH;
   const int v = readExpander();
   return v >= 0 && ((v >> EXPANDER_PWR_BIT) & 1);
 }
@@ -1068,7 +1088,7 @@ static void drawAbout() {
         if (igQr[y][x] == '#') gfx->fillRect(x0 + (x + quiet) * mod, y0 + (y + quiet) * mod, mod, mod, BLACK);
   }
   char t[48];
-  snprintf(t, sizeof(t), "Remote v%s (%s)", FW_VERSION, PRODUCT_HARDWARE);
+  snprintf(t, sizeof(t), "Remote v%s (%s)", FW_VERSION, board->hardware);
   drawLine(t, CX, 322, GREY, 390, &FreeSansBold12pt7b);
   char macUp[sizeof(myMac)];   // shown in capitals; myMac stays lowercase for WLED's linked list
   for (size_t i = 0; i < sizeof(myMac); ++i) macUp[i] = toupper((unsigned char)myMac[i]);
@@ -1962,7 +1982,7 @@ static void otaCheck() {
     otaLeave();
     return;
   }
-  const String want = String("\"ESP_NOW_Remote-") + PRODUCT_HARDWARE + ".bin\"";
+  const String want = String("\"ESP_NOW_Remote-") + board->hardware + ".bin\"";
   const int a = js.indexOf(want);
   if (a < 0) { otaFail("No update for this remote model yet"); return; }
   otaUrl = jsonStr(js, "browser_download_url", a);
@@ -2099,7 +2119,11 @@ static void factoryReset() {
 
 static void moduleInfo();   // optional local module (defined further down)
 static void printInfo() {
-  Log.printf("SkidFx ESPNOW Remote v%s (%s)\n", FW_VERSION, PRODUCT_HARDWARE);
+  Log.printf("SkidFx ESPNOW Remote v%s (%s)\n", FW_VERSION, board->hardware);
+  uint32_t flashSize = 0;
+  esp_flash_get_physical_size(nullptr, &flashSize);
+  Log.printf("Board %s, flash %lu MB, touch %d, pmu %d, imu %d\n", board->hardware, (unsigned long)(flashSize >> 20),
+             touchReady, pmuReady, imuReady);
   moduleInfo();
   Log.printf("Remote MAC %s, channel %u, Wi-Fi \"%s\", %s\n", myMac, espChannel, wifiSsid,
                 synced ? "synced" : "generic");
@@ -2983,7 +3007,7 @@ static void handleCommand(const char *cmd) {
   if (strcmp(cmd, "SKIDFX_INFO") == 0) {
     // "mac" is the STA MAC: the address ESP-NOW presses come from, which controllers link.
     Log.printf("\nSKIDFX_INFO {\"protocol\":1,\"product\":\"%s\",\"hardware\":\"%s\",\"firmware\":\"%s\",\"mac\":\"%s\"}\n",
-                  PRODUCT_NAME, PRODUCT_HARDWARE, FW_VERSION, myMac);
+                  PRODUCT_NAME, board->hardware, FW_VERSION, myMac);
     return;
   }
   if (strcmp(cmd, "bye") == 0) {   // computer stops reading: silent again until the next line
@@ -3205,6 +3229,8 @@ void setup() {
 
   Wire.begin(I2C_SDA, I2C_SCL);
   Wire.setClock(400000);
+  detectBoard();
+  panel = new Arduino_CO5300(lcdBus, board->lcdRst, 0, SCREEN, SCREEN, 6, 0, 0, 0);
   if (!panel->begin()) { Log.println("ERROR: CO5300 init failed"); return; }
   panel->setBrightness(0);
   // The panel's memory holds random pixels at power-on. presentFrame() only
@@ -3223,7 +3249,7 @@ void setup() {
   panel->setBrightness(BRIGHTNESS);
 
   if (pmu.begin(Wire, AXP2101_SLAVE_ADDRESS, I2C_SDA, I2C_SCL)) trimPmuRails();
-  touch.setPins(TOUCH_RST, TOUCH_IRQ);
+  touch.setPins(board->touchRst, TOUCH_IRQ);
   touchReady = touch.begin(Wire, CST92XX_SLAVE_ADDRESS, I2C_SDA, I2C_SCL);
   if (touchReady) {
     touch.setMaxCoordinates(SCREEN, SCREEN);

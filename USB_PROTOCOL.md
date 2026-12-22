@@ -33,6 +33,9 @@ serial terminal) talks to the remote over its USB cable.
 SKIDFX_INFO {"protocol":1,"product":"Remote","hardware":"A175","firmware":"1.1.1","mac":"84c7bb61cf78"}
 ```
 
+`hardware` is `A175` (Waveshare 1.75 / 1.75-G) or, from 1.3.0, `A175C` (1.75C). Firmware before
+1.3.0 does not work on the 1.75C (dark screen).
+
 `mac` is the address the remote's button presses come from (ESP-NOW), the one a light
 controller or SkidFx Sync links. A program can use `"firmware"` ≥ 1.1.0 to know the commands
 below exist.

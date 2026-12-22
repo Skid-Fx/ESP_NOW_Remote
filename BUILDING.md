@@ -2,8 +2,10 @@
 
 ## Hardware
 
-- Waveshare ESP32-S3-Touch-AMOLED-1.75 (tested on the ESP32-S3-Touch-AMOLED-1.75G/C;
-  works without GPS)
+- Waveshare ESP32-S3-Touch-AMOLED-1.75 or 1.75-G (with GPS): hardware id `A175`
+- Waveshare ESP32-S3-Touch-AMOLED-1.75C: hardware id `A175C` (1.3.0 and later)
+
+One build runs on all of them: it finds out at start-up which board it is on.
 - Optional LiPo battery (MX1.25 connector)
 
 ## Flashing a ready-made release
@@ -72,9 +74,10 @@ repository and install it if its version is higher than their own.
 3. Create a GitHub release with tag `vX.Y.Z` (matching `FW_VERSION`), marked as
    the latest release, with these assets:
    - `ESP_NOW_Remote-A175.bin`: the app image. The name must be exactly
-     `ESP_NOW_Remote-<hardware>.bin` (`A175` = `PRODUCT_HARDWARE`), or remotes
-     won't find it.
-   - `ESP_NOW_Remote-A175.merged.bin`: full flash image for USB installs at `0x0`.
+     `ESP_NOW_Remote-<hardware>.bin`, or remotes won't find it.
+   - `ESP_NOW_Remote-A175C.bin`: the same file again, under the 1.75C's hardware id.
+   - `ESP_NOW_Remote-A175.merged.bin` and `ESP_NOW_Remote-A175C.merged.bin`: full
+     flash image for USB installs at `0x0` (the same file under both names).
 
 The download uses HTTPS checked against the built-in root certificates, and the
 file is checked against the SHA-256 that GitHub publishes for the asset before
