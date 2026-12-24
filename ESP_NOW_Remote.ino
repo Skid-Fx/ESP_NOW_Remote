@@ -578,10 +578,11 @@ static RTC_DATA_ATTR bool simBattery = false;
 // Power log, printed by "i": what woke or restarted the remote, and what sleep costs.
 // Kept through deep sleep and restarts, lost when the power is cut.
 struct PowerEvent { uint32_t t; uint16_t mv; char what; uint8_t info; };
-static constexpr uint32_t POWER_LOG_MAGIC = 0x504C4F31;
+static constexpr uint32_t POWER_LOG_MAGIC = 0x504C4F32;
 static constexpr int POWER_LOG_N = 16;
 static RTC_NOINIT_ATTR struct {
   uint32_t magic, count, pwrBlips, bootBlips;
+  uint8_t chargerWas[3];                    // charge current, end current, voltage limit before we set them
   PowerEvent ev[POWER_LOG_N];
 } powerLog;
 static uint8_t audioOff = 0;                               // 1 = speaker chip, 2 = mic chip shut down
@@ -595,7 +596,21 @@ static void notePower(char what, uint8_t info) {
       {(uint32_t)time(nullptr), (uint16_t)(pmuReady ? pmu.getBattVoltage() : 0), what, info};
 }
 
+// The 1.75C's battery is a 4.2 V cell; the power chip's own limit is lower. The 1.75 keeps its default.
+static void setupCharger() {
+  if (powerLog.magic != POWER_LOG_MAGIC) {   // first start since the power was cut: the chip's own settings
+    memset(&powerLog, 0, sizeof(powerLog));
+    powerLog.magic = POWER_LOG_MAGIC;
+    for (int i = 0; i < 3; ++i) powerLog.chargerWas[i] = pmu.readRegister(0x62 + i);
+  }
+  if (board == &BOARD_175C) pmu.setChargeTargetVoltage(XPOWERS_AXP2101_CHG_VOL_4V2);
+}
+
 static void printPowerLog() {
+  if (pmuReady)
+    Log.printf("Charger current/end/limit: was %02x %02x %02x, now %02x %02x %02x; gauge %02x %02x\n",
+               powerLog.chargerWas[0], powerLog.chargerWas[1], powerLog.chargerWas[2], pmu.readRegister(0x62),
+               pmu.readRegister(0x63), pmu.readRegister(0x64), pmu.readRegister(0x18), pmu.readRegister(0xA2));
   Log.printf("Power outputs at start: DC %02x, LDO %02x %02x; audio off %u\n", railsDc, railsLdo, railsLdo2, audioOff);
   if (powerLog.magic != POWER_LOG_MAGIC) return;
   Log.printf("Button blips ignored: PWR %lu, BOOT %lu\nPower log:\n",
@@ -3373,6 +3388,7 @@ void setup() {
     pmu.setPowerKeyPressOffTime(XPOWERS_POWEROFF_4S);
     pmu.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);   // its alert pin is not read; held low it wastes current
     pmu.clearIrqStatus();
+    setupCharger();
     notePower('R', (uint8_t)(esp_reset_reason() | esp_sleep_get_wakeup_cause() << 4));
     readBattery();
   }
