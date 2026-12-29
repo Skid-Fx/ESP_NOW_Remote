@@ -27,8 +27,8 @@
 //   BOOT ..................... wakes the remote from deep sleep
 //
 // POWER (battery life first)
-//   15 s idle: screen dims, radio off.   30 s idle: screen off, light sleep.
-//   3 min without touch, button or movement (on battery): deep sleep.
+//   30 s idle: screen dims, radio off.   1 min idle: screen off, light sleep.
+//   5 min without touch or button (on battery): deep sleep. Times: Settings > Screen & sleep.
 //   On USB there is no deep sleep and the screen shows charge status.
 //
 // WLED protocol notes (verified against wled00/remote.cpp, udp.cpp, cfg.cpp):
@@ -74,6 +74,7 @@
 #include "skidfx_logo.h"
 #include "instagram_qr.h"
 #include "instagram_icon.h"
+#include "studio_icon.h"
 
 // USB log stays silent until the computer sends a line (any command, or just
 // Enter): with nothing sent, an attached computer can't slow the remote down.
@@ -97,10 +98,11 @@ static constexpr uint8_t DEFAULT_CHANNEL = 1;
 
 static constexpr uint8_t BRIGHTNESS = 150;           // 0-255, active screen
 static constexpr uint8_t DIM_BRIGHTNESS = 20;        // dimmed screen
-static constexpr uint32_t DIM_AFTER_MS = 15000;      // idle -> dim + radio off (battery)
+// Times on battery, set on the "Screen & sleep" page (setTimes).
+static uint32_t DIM_AFTER_MS = 30000;       // idle -> dim + radio off: half the screen off time
 static constexpr uint32_t DIM_AFTER_USB_MS = 60000;  // idle -> dim when on USB (never turns off)
-static constexpr uint32_t OFF_AFTER_MS = 30000;      // idle -> screen off
-static constexpr uint32_t SLEEP_AFTER_MS = 180000;   // no touch/button -> deep sleep
+static uint32_t OFF_AFTER_MS = 60000;       // idle -> screen off
+static uint32_t SLEEP_AFTER_MS = 300000;    // no touch/button -> deep sleep
 static constexpr uint32_t SPLASH_MS = 900;
 static constexpr uint32_t CPU_ACTIVE_MHZ = 240;      // fast drawing while in use
 static constexpr uint32_t CPU_IDLE_MHZ = 80;         // dimmed / screen off
@@ -480,6 +482,25 @@ static bool needResync = false;   // synced with an older code scheme
 static char ctrlPin[5] = "";
 static int bootId = 0;            // controller's start-up preset (0 = none/unknown)
 
+// Choices on the "Screen & sleep" page, in seconds. Deep sleep always comes after screen off.
+static const uint16_t SCREEN_TIMES[] = {30, 60, 120, 300}, SLEEP_TIMES[] = {180, 300, 600, 1800};
+static uint16_t screenOffS = 60, sleepAfterS = 300;
+
+static void setTimes(uint16_t offS, uint16_t sleepS) {
+  screenOffS = 60; sleepAfterS = 300;                    // anything unknown: as delivered
+  for (uint16_t t : SCREEN_TIMES) if (t == offS) screenOffS = t;
+  for (uint16_t t : SLEEP_TIMES) if (t == sleepS) sleepAfterS = t;
+  for (uint16_t t : SLEEP_TIMES) if (sleepAfterS <= screenOffS && t > screenOffS) sleepAfterS = t;
+  OFF_AFTER_MS = screenOffS * 1000UL;
+  DIM_AFTER_MS = OFF_AFTER_MS / 2;
+  SLEEP_AFTER_MS = sleepAfterS * 1000UL;
+}
+
+static uint16_t nextTime(const uint16_t *list, uint16_t cur) {   // both lists have 4 choices
+  for (int i = 0; i < 4; ++i) if (list[i] > cur) return list[i];
+  return list[0];
+}
+
 static void loadSettings() {
   prefs.begin("wledremote", true);
   synced = prefs.getBool("synced", false);
@@ -491,6 +512,7 @@ static void loadSettings() {
   prefs.getString("ussid", otaSsid, sizeof(otaSsid));
   prefs.getString("upass", otaPass, sizeof(otaPass));
   bootId = prefs.getInt("boot", 0);
+  setTimes(prefs.getUShort("tscreen", 60), prefs.getUShort("tsleep", 300));
   needResync = prefs.getUChar("rjv", 0) < REMOTE_JSON_VER;
   presets.clear();
   bool hasList = false;
@@ -503,7 +525,9 @@ static void loadSettings() {
       if (nl < 0) nl = blob.length();
       const String line = blob.substring(start, nl);
       const int tab = line.indexOf('\t');
-      if (tab > 0) presets.push_back({line.substring(0, tab).toInt(), line.substring(tab + 1)});
+      const int tab2 = line.indexOf('\t', tab + 1);   // third field, only at effects made in Studio
+      if (tab > 0) presets.push_back({(int)line.substring(0, tab).toInt(),
+                                      tab2 > 0 ? line.substring(tab + 1, tab2) : line.substring(tab + 1), tab2 > 0});
       start = nl + 1;
     }
   }
@@ -529,6 +553,13 @@ static void saveOtaWifi() {
   prefs.end();
 }
 
+static void saveTimes() {
+  prefs.begin("wledremote", false);
+  prefs.putUShort("tscreen", screenOffS);
+  prefs.putUShort("tsleep", sleepAfterS);
+  prefs.end();
+}
+
 static void saveBoot() {
   prefs.begin("wledremote", false);
   prefs.putInt("boot", bootId);
@@ -543,7 +574,7 @@ static void savePin() {
 
 static void saveSync() {
   String blob;
-  for (auto &p : presets) blob += String(p.id) + "\t" + p.name + "\n";
+  for (auto &p : presets) blob += String(p.id) + "\t" + p.name + (p.studio ? "\tS\n" : "\n");
   prefs.begin("wledremote", false);
   prefs.putBool("synced", synced);
   prefs.putUChar("chan", espChannel);
@@ -960,6 +991,17 @@ static void drawStarOutline(float cx, float cy, float r, uint16_t c) {
   }
 }
 
+// Icon at effects made in SkidFx Studio; one colour on a lit button.
+static void drawStudioIcon(int x0, int y0, bool black) {
+  uint16_t *f = gfx->getFramebuffer();
+  for (int y = 0; y < STUDIO_ICON_SIZE; ++y)
+    for (int x = 0; x < STUDIO_ICON_SIZE; ++x) {
+      const uint32_t v = studioIcon[y * STUDIO_ICON_SIZE + x];
+      uint16_t &d = f[(y0 + y) * SCREEN + x0 + x];
+      d = blend565(d, black ? BLACK : rgb((v >> 16) & 255, (v >> 8) & 255, v & 255), (v >> 24) / 255.0f);
+    }
+}
+
 static void drawMain() {
   gfx->fillScreen(BLACK);
   const int page = pages[pageIdx];
@@ -993,12 +1035,13 @@ static void drawMain() {
     const bool isBoot = id == bootId;       // start-up preset: outline star like WLED's list
     if (synced) {
       const PresetEntry *p = presetById(id);
-      if (isBoot) {
-        const int nw = textWidth(num, &FreeSansBold9pt7b);
-        drawStarOutline(x - (nw + 22) / 2.0f + 8, y - 27, 9, solid ? BLACK : WHITE);
-        drawLine(num, (int)(x + 11), (int)y - 26, solid ? BLACK : col, 70, &FreeSansBold9pt7b);
-      } else
-      drawLine(num, (int)x, (int)y - 26, solid ? BLACK : col, 70, &FreeSansBold9pt7b);
+      const bool studio = p && p->studio;
+      const int nw = textWidth(num, &FreeSansBold9pt7b);   // star, Studio icon and number, centred together
+      const int starW = isBoot ? 22 : 0, iconW = studio ? STUDIO_ICON_SIZE + 4 : 0;
+      const float left = x - (starW + iconW + nw) / 2.0f;
+      if (isBoot) drawStarOutline(left + 8, y - 27, 9, solid ? BLACK : WHITE);
+      if (studio) drawStudioIcon((int)(left + starW), (int)y - 38, solid);
+      drawLine(num, (int)(left + starW + iconW + nw / 2.0f), (int)y - 26, solid ? BLACK : col, 70, &FreeSansBold9pt7b);
       drawWrapped(p ? p->name.c_str() : "", (int)x, (int)y + 8, solid ? BLACK : WHITE,
                   (int)(TILE_R * 2 - 14), &FreeSansBold9pt7b, nullptr, 19);
     } else {
@@ -1084,8 +1127,8 @@ static void finishList(const ScrollList &L) {
 
 // ------------------------------ Menu screen --------------------------------
 // Factory reset sits last, away from the everyday buttons.
-enum { MENU_SYNC, MENU_WIFI, MENU_CLEAR, MENU_BACK, MENU_ABOUT, MENU_OTA, MENU_RESET, MENU_COUNT };
-static const char *MENU_ITEMS[MENU_COUNT] = {"Sync presets", "Wi-Fi", "Clear sync", "Back", "About",
+enum { MENU_SYNC, MENU_WIFI, MENU_CLEAR, MENU_BACK, MENU_TIMES, MENU_ABOUT, MENU_OTA, MENU_RESET, MENU_COUNT };
+static const char *MENU_ITEMS[MENU_COUNT] = {"Sync presets", "Wi-Fi", "Clear sync", "Back", "Screen & sleep", "About",
                                              "Check for updates", "Factory reset"};
 // Tall buttons for big fingers. Four fit (Back is the 4th); About peeks in and
 // the rest are reached by scrolling down.
@@ -1174,6 +1217,23 @@ static void fmtMac(const String &m, char *out, size_t n) {
 // so a double tap cannot confirm by accident.
 static const Rect CONF_NO = {78, 92, 145, 50};
 static const Rect CONF_YES = {243, 92, 145, 50};
+
+// ------------------------------ Screen & sleep ------------------------------
+static const Rect TIMES_BTNS[3] = {{73, 140, 320, 62}, {73, 214, 320, 62}, {158, 330, 150, 50}};
+
+static void drawTimes() {
+  gfx->fillScreen(BLACK);
+  drawLine("Screen & sleep", CX, 80, ACCENT, 300, &FreeSansBold12pt7b);
+  char t[32];
+  if (screenOffS < 60) snprintf(t, sizeof(t), "Screen off: %u s", screenOffS);
+  else snprintf(t, sizeof(t), "Screen off: %u min", screenOffS / 60);
+  button(TIMES_BTNS[0], t, PANEL_C, GREY, WHITE, pressedButton == 0);
+  snprintf(t, sizeof(t), "Deep sleep: %u min", sleepAfterS / 60);
+  button(TIMES_BTNS[1], t, PANEL_C, GREY, WHITE, pressedButton == 1);
+  drawLine("Tap to change", CX, 302, GREY, 300, &FreeSansBold9pt7b);
+  button(TIMES_BTNS[2], "Back", PANEL_C, GREY, WHITE, pressedButton == 2);
+  presentFrame();
+}
 
 static String presetLabel(int id) {
   const PresetEntry *p = synced ? presetById(id) : nullptr;
@@ -1380,6 +1440,8 @@ static void openKeyboard(const String &ssid) {
 }
 
 // --------------------------------- Sync ------------------------------------
+static constexpr uint32_t HOLD_MS = 700;
+static bool joining = false, joinCancelled = false;   // waiting for Wi-Fi: MENU held cancels
 static const char *progTitle = "Syncing", *progDone = "Synced", *progFail = "Sync failed";
 
 static void syncProgress(int pct, const char *err = nullptr) {
@@ -1397,15 +1459,44 @@ static void syncProgress(int pct, const char *err = nullptr) {
     gfx->fillRoundRect(bx, by, fw, bh, bh / 2, pct >= 100 ? GREEN : ACCENT);
     char t[8]; snprintf(t, sizeof(t), "%d%%", min(pct, 100));
     drawLine(t, CX, 268, GREY, 100, &FreeSansBold12pt7b);
+    if (joining) drawLine("Hold MENU to cancel", CX, 330, GREY, 300, &FreeSansBold12pt7b);
   }
   presentFrame();
+}
+
+// Joins a network while the bar runs to pctTo. False = not joined, or cancelled (joinCancelled).
+static bool joinWifi(const char *ssid, const char *pass, uint32_t ms, uint32_t retryMs, int pctTo) {
+  joinCancelled = false;
+  joining = true;
+  WiFi.begin(ssid, pass);
+  const uint32_t t0 = millis();
+  uint32_t heldMs = 0;
+  int lastPct = -1;
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < ms) {
+    if (millis() - t0 > retryMs && WiFi.status() == WL_CONNECT_FAILED) WiFi.begin(ssid, pass);
+    const int pct = (millis() - t0) * pctTo / ms;
+    if (pct != lastPct) { syncProgress(pct); lastPct = pct; }
+    if (digitalRead(BOOT_BTN) == HIGH) heldMs = 0;
+    else if (!heldMs) heldMs = millis();
+    else if (millis() - heldMs >= HOLD_MS) { joinCancelled = true; break; }
+    delay(100);
+  }
+  joining = false;
+  if (joinCancelled) {
+    Log.println("Wi-Fi: cancelled with MENU");
+    gfx->fillScreen(BLACK);
+    drawLine("Cancelled", CX, CY, AMBER, 320, &FreeSansBold18pt7b);
+    presentFrame();
+    while (digitalRead(BOOT_BTN) == LOW) { feedLoopWDT(); delay(20); }   // letting go must not press anything
+  }
+  return !joinCancelled && WiFi.status() == WL_CONNECTED;
 }
 
 // Streaming parse of presets.json: top-level id -> "n" inside that object.
 static void parsePresets(const String &js, std::vector<PresetEntry> &out) {
   int depth = 0, curId = -1;
-  bool nextIsName = false;
-  String curName;
+  bool nextIsName = false, nextIsKind = false;
+  String curName, curKind;
   const int n = js.length();
   for (int i = 0; i < n; ++i) {
     const char ch = js[i];
@@ -1413,13 +1504,15 @@ static void parsePresets(const String &js, std::vector<PresetEntry> &out) {
       ++depth;
     } else if (ch == '}' || ch == ']') {
       if (depth == 2 && curId > 0 && curId <= MAX_PRESET_ID) {
+        const bool studio = curKind == "studio";   // "k": sent by newer controllers only
+        if (studio && curName.endsWith(".skfx")) curName.remove(curName.length() - 5);
         if (curName.isEmpty()) curName = "Preset " + String(curId);
-        out.push_back({curId, curName});
+        out.push_back({curId, curName, studio});
         curId = -1;
       }
       --depth;
     } else if (ch == ',') {
-      nextIsName = false;
+      nextIsName = nextIsKind = false;
     } else if (ch == '"') {
       String s;
       for (++i; i < n && js[i] != '"'; ++i) {
@@ -1433,11 +1526,14 @@ static void parsePresets(const String &js, std::vector<PresetEntry> &out) {
       int j = i + 1;
       while (j < n && isspace((unsigned char)js[j])) ++j;
       if (j < n && js[j] == ':') {
-        if (depth == 1) { curId = s.toInt(); curName = ""; }
-        else if (depth == 2) nextIsName = (s == "n");
+        if (depth == 1) { curId = s.toInt(); curName = ""; curKind = ""; }
+        else if (depth == 2) { nextIsName = s == "n"; nextIsKind = s == "k"; }
       } else if (depth == 2 && nextIsName) {
         curName = s;
         nextIsName = false;
+      } else if (depth == 2 && nextIsKind) {
+        curKind = s;
+        nextIsKind = false;
       }
     }
   }
@@ -1605,15 +1701,7 @@ static bool runSync() {
   esp_wifi_start();
   WiFi.persistent(false);
   WiFi.setAutoReconnect(true);    // WLED's AP blinks out while it hunts for its home network
-  WiFi.begin(wifiSsid, wifiPass);
-  const uint32_t t0 = millis();
-  int lastPct = -1;
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 25000) {
-    if (millis() - t0 > 12000 && WiFi.status() == WL_CONNECT_FAILED) { WiFi.begin(wifiSsid, wifiPass); }
-    const int pct = (millis() - t0) * 35 / 25000;
-    if (pct != lastPct) { syncProgress(pct); lastPct = pct; }
-    delay(100);
-  }
+  const bool joined = joinWifi(wifiSsid, wifiPass, 25000, 12000, 35);
 
   bool ok = false, pinNeeded = false, slotsNeeded = false;
   char err[64] = "";
@@ -1622,7 +1710,7 @@ static bool runSync() {
   uint8_t newChannel = espChannel;
   int newBoot = bootId;
 
-  if (WiFi.status() != WL_CONNECTED) {
+  if (!joined) {
     snprintf(err, sizeof(err), "Could not join %s. Check the password.", wifiSsid);
   } else {
     const String host = "http://" + WiFi.gatewayIP().toString();
@@ -1746,6 +1834,9 @@ static bool runSync() {
       const bool wrong = ctrlPin[0] != 0;
       if (wrong) pinTriedMs = millis();
       openPinPad(PIN_FOR_SYNC, wrong);
+    } else if (joinCancelled) {
+      setStatus("Sync cancelled");
+      goScreen(SCR_MENU);
     } else {
       syncProgress(0, err);
       waitTapOrBoot(8000);
@@ -1771,18 +1862,10 @@ static bool setBootPreset(int id) {
   esp_wifi_start();
   WiFi.persistent(false);
   WiFi.setAutoReconnect(true);
-  WiFi.begin(wifiSsid, wifiPass);
-  const uint32_t t0 = millis();
-  int lastPct = -1;
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 25000) {
-    if (millis() - t0 > 12000 && WiFi.status() == WL_CONNECT_FAILED) WiFi.begin(wifiSsid, wifiPass);
-    const int pct = (millis() - t0) * 50 / 25000;
-    if (pct != lastPct) { syncProgress(pct); lastPct = pct; }
-    delay(100);
-  }
+  const bool joined = joinWifi(wifiSsid, wifiPass, 25000, 12000, 50);
   bool ok = false;
   char err[64] = "";
-  if (WiFi.status() != WL_CONNECTED) {
+  if (!joined) {
     snprintf(err, sizeof(err), "Could not join %s. Check the password.", wifiSsid);
   } else {
     const String host = "http://" + WiFi.gatewayIP().toString();
@@ -1838,8 +1921,10 @@ static bool setBootPreset(int id) {
       lastInputMs = millis();
       return false;
     }
-    syncProgress(0, err);
-    waitTapOrBoot(8000);
+    if (!joinCancelled) {
+      syncProgress(0, err);
+      waitTapOrBoot(8000);
+    }
   }
   goScreen(SCR_MAIN);
   setCpuFrequencyMhz(CPU_ACTIVE_MHZ);
@@ -1965,18 +2050,10 @@ static bool otaJoin(int pctTo) {
   esp_wifi_start();
   WiFi.persistent(false);
   WiFi.setAutoReconnect(true);
-  WiFi.begin(otaSsid, otaPass);
+  const bool joined = joinWifi(otaSsid, otaPass, 20000, 10000, pctTo);
   WiFi.setSleep(false);          // no Wi-Fi power saving: downloads are several times faster
-  const uint32_t t0 = millis();
-  int lastPct = -1;
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) {
-    if (millis() - t0 > 10000 && WiFi.status() == WL_CONNECT_FAILED) WiFi.begin(otaSsid, otaPass);
-    const int pct = (millis() - t0) * pctTo / 20000;
-    if (pct != lastPct) { syncProgress(pct); lastPct = pct; }
-    delay(100);
-  }
-  Log.printf("OTA: Wi-Fi \"%s\" %s\n", otaSsid, WiFi.status() == WL_CONNECTED ? "joined" : "failed");
-  return WiFi.status() == WL_CONNECTED;
+  Log.printf("OTA: Wi-Fi \"%s\" %s\n", otaSsid, joined ? "joined" : "failed");
+  return joined;
 }
 
 static void otaLeave() {
@@ -2003,6 +2080,7 @@ static void otaCheck() {
   progTitle = "Checking"; progDone = "Checked"; progFail = "Check failed";
   syncProgress(0);
   if (!otaJoin(50)) {
+    if (joinCancelled) { otaLeave(); goScreen(SCR_MENU); return; }
     char m[64]; snprintf(m, sizeof(m), "Could not join %s", otaSsid);
     otaFail(m);
     return;
@@ -2055,7 +2133,12 @@ static void otaInstall() {
   if (!onUsb && batteryPct >= 0 && batteryPct < OTA_MIN_BATTERY) { otaFail("Charge the remote to 30% first"); return; }
   progTitle = "Updating"; progDone = "Updated"; progFail = "Update failed";
   syncProgress(0);
-  if (!otaJoin(8)) { char m[64]; snprintf(m, sizeof(m), "Could not join %s", otaSsid); otaFail(m); return; }
+  if (!otaJoin(8)) {
+    if (joinCancelled) { otaLeave(); goScreen(SCR_MENU); return; }
+    char m[64]; snprintf(m, sizeof(m), "Could not join %s", otaSsid);
+    otaFail(m);
+    return;
+  }
   NetworkClientSecure client;
   otaSecure(client);
   HTTPClient http;
@@ -2185,10 +2268,11 @@ static void printInfo() {
              (unsigned long)usbRescues);
   if (pmuReady) Log.printf("Battery %u mV, charger state %d\n", pmu.getBattVoltage(), (int)pmu.getChargerStatus());
   printPowerLog();
+  Log.printf("Screen off after %u s, deep sleep after %u s\n", screenOffS, sleepAfterS);
   Log.printf("Internal RAM free %u, lowest %u; last restart reason %d\n",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
              (int)esp_reset_reason());
-  for (auto &p : presets) Log.printf("  preset %3d  %s\n", p.id, p.name.c_str());
+  for (auto &p : presets) Log.printf("  preset %3d  %s%s\n", p.id, p.name.c_str(), p.studio ? "  (Studio)" : "");
 }
 
 // ----------------------------- Power states --------------------------------
@@ -2265,7 +2349,6 @@ static void lightNap() {
 static constexpr uint32_t TOUCH_POLL_MS = 20;
 static constexpr uint32_t SWIPE_POLL_MS = 10;   // read faster while a swipe may be under way
 static constexpr uint32_t RELEASE_DEBOUNCE_MS = 80;
-static constexpr uint32_t HOLD_MS = 700;
 static constexpr uint32_t ABOUT_HOLD_MS = 2000;   // About: a longer hold (module)
 
 // Circling a finger around the screen: clockwise = brighter.
@@ -2355,6 +2438,9 @@ static int hitTestScreen(int x, int y) {
       return menuList.hit(x, y);
     case SCR_ABOUT:
       return Rect{158, 380, 150, 44}.hit(x, y) ? 0 : -1;
+    case SCR_TIMES:
+      for (int i = 0; i < 3; ++i) if (TIMES_BTNS[i].hit(x, y)) return i;
+      return -1;
     case SCR_OTA:
       return otaHit(x, y);
     case SCR_SLOTS:
@@ -2388,9 +2474,17 @@ static void activate(int b) {
       else if (b == MENU_WIFI) { netsForOta = false; goScreen(SCR_NETS); scanNets(); }
       else if (b == MENU_OTA) openUpdates();
       else if (b == MENU_CLEAR) { if (synced) { confirmWhat = CONFIRM_CLEAR; goScreen(SCR_CONFIRM); } }
+      else if (b == MENU_TIMES) goScreen(SCR_TIMES);
       else if (b == MENU_ABOUT) goScreen(SCR_ABOUT);
       else if (b == MENU_RESET) { confirmWhat = CONFIRM_RESET; goScreen(SCR_CONFIRM); }
       else if (b == MENU_BACK) goScreen(SCR_MAIN);
+      break;
+    case SCR_TIMES:
+      if (b == 2) { goScreen(SCR_MENU); break; }
+      if (b == 0) setTimes(nextTime(SCREEN_TIMES, screenOffS), sleepAfterS);
+      else if (b == 1) setTimes(screenOffS, nextTime(SLEEP_TIMES, sleepAfterS));
+      saveTimes();
+      uiDirty = true;
       break;
     case SCR_ABOUT:
       goScreen(SCR_MENU);
@@ -3499,6 +3593,7 @@ void loop() {
       case SCR_KEYS: drawKeys(); break;
       case SCR_PIN: drawPinPad(); break;
       case SCR_ABOUT: drawAbout(); break;
+      case SCR_TIMES: drawTimes(); break;
       case SCR_CONFIRM: drawConfirm(); break;
       case SCR_POWEROFF: drawPowerOff(); break;
       case SCR_UPDATE: drawUpdating(); break;

@@ -30,6 +30,7 @@ struct ScrollList {
 struct PresetEntry {
   int id;
   String name;
+  bool studio = false;   // made in SkidFx Studio
 };
 
 struct NetInfo {
@@ -38,7 +39,7 @@ struct NetInfo {
   bool open;
 };
 
-enum Screen { SCR_MAIN, SCR_MENU, SCR_NETS, SCR_KEYS, SCR_ABOUT, SCR_CONFIRM, SCR_POWEROFF, SCR_UPDATE, SCR_PIN, SCR_OTA, SCR_SLOTS };
+enum Screen { SCR_MAIN, SCR_MENU, SCR_NETS, SCR_KEYS, SCR_ABOUT, SCR_CONFIRM, SCR_POWEROFF, SCR_UPDATE, SCR_PIN, SCR_OTA, SCR_SLOTS, SCR_TIMES };
 enum PinFor { PIN_FOR_SYNC, PIN_FOR_BOOT };
 enum ConfirmWhat { CONFIRM_CLEAR, CONFIRM_RESET, CONFIRM_BOOT, CONFIRM_SLOT };
 enum PowerState { PS_ACTIVE, PS_DIM, PS_OFF };
