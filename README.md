@@ -3,21 +3,24 @@
 A wireless touchscreen remote for your SkidFx lights. Pick an effect with one
 tap, from right beside the car.
 
-Tested on the Waveshare **ESP32-S3-Touch-AMOLED-1.75G/C**.
+Made for the Waveshare **ESP32-S3-Touch-AMOLED-1.75C**; the same firmware also
+runs on the 1.75 and 1.75-G.
 
 ## What it does
 
 - **Your effects on the screen:** buttons show your effect names and colours,
   eight to a page
 - **Sync:** one tap in the menu pairs the remote with your SkidFx Controller
-  and loads your effects
+  and loads your effects. Hold **MENU** to cancel while it is still connecting
+- **Studio icon:** effects made in SkidFx Studio get a small icon, if your
+  controller supports it
 - **Ready out of the box:** effects 1–7 and lights on/off work before you sync
 - **Lights on/off:** hold the middle of the screen, or press the side button
 - **Brightness:** draw a circle around the screen, clockwise for brighter
 - **Start-up effect:** hold a preset for 5 seconds to make it the controller's
   boot preset; it is marked with a star.
 - **Screen lock:** swipe down from the top to pull the blind over the screen;
-  swipe up, or hold the side button (BOOT), to raise it. While locked,
+  swipe up, or hold the **MENU** side button, to raise it. While locked,
   touches and button taps can't change anything
 - **PIN support:** if your SkidFx Controller is protected by a PIN, the remote asks for it
 - **OTA firmware updates:** get new features wirelessly over your home Wi-Fi or
@@ -27,18 +30,19 @@ Tested on the Waveshare **ESP32-S3-Touch-AMOLED-1.75G/C**.
 - **Works anywhere:** keeps working at home, at the track or on your phone's hotspot
 - **Long battery life:** dims, turns the screen off and sleeps when not in use;
   once the screen has dimmed, press a button to wake it (touch can't wake it,
-  so nothing gets pressed by accident in a pocket)
+  so nothing gets pressed by accident in a pocket). Choose the times under
+  **Screen & sleep** in the menu
 
 ## Getting started
 
 1. Turn your SkidFx Controller on.
-2. On the remote, hold the side button (BOOT) to open the menu.
+2. On the remote, hold the **MENU** side button to open the menu.
 3. Choose your SkidFx Controller's Wi-Fi network and tap **Sync**.
 4. Your effects appear on the buttons. Tap one to play it.
 
 ## Updating the remote (OTA)
 
-1. Hold the side button (BOOT) to open the menu, scroll down and tap
+1. Hold the **MENU** side button to open the menu, scroll down and tap
    **Check for updates**.
 2. The first time, tap **Wi-Fi** and choose a network with internet: your home
    Wi-Fi or your phone's hotspot. The remote remembers it.
