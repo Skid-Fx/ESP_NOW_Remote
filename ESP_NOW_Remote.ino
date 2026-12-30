@@ -88,12 +88,14 @@ class QuietLog : public Print {
 static QuietLog Log;
 
 // ============================ USER CONFIG ==================================
-static const char *FW_VERSION = "1.3.0";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
+static const char *FW_VERSION = "1.3.1";     // MAJOR.MINOR.PATCH (SkidFx updater compares these)
 // SkidFx firmware updater identity (protocol 1, same as RevLink). The hardware
 // id is board->hardware, found at start-up: one build runs on every board.
 static const char *PRODUCT_NAME = "Remote";
 static constexpr uint32_t UPDATE_HOLD_MS = 30000;   // "Updating" screen timeout
-static const char *DEFAULT_WLED_PASS = "wled1234";   // WLED's factory AP password
+// Every SkidFx Controller's own network: how its name starts, and the password it is delivered with.
+static const char *CTRL_NET_PREFIX = "SkidFx_";
+static const char *CTRL_NET_PASS = "skidfx123";
 static constexpr uint8_t DEFAULT_CHANNEL = 1;
 
 static constexpr uint8_t BRIGHTNESS = 150;           // 0-255, active screen
@@ -1340,16 +1342,15 @@ static void drawNets(const char *msg = nullptr) {
   if (msg) {
     drawLine(msg, CX, CY, GREY, 300, &FreeSansBold12pt7b);
   } else if (nets.empty()) {
-    drawLine("No networks found", CX, CY, GREY, 300, &FreeSansBold12pt7b);
+    drawLine(netsForOta ? "No networks found" : "No controllers found", CX, CY, GREY, 300, &FreeSansBold12pt7b);
   } else {
     netList.count = nets.size();
     for (int i = 0; i < (int)nets.size(); ++i) {
       if (!netList.visible(i)) continue;
       const Rect r = netList.item(i);
-      const bool isWled = !netsForOta && nets[i].ssid.startsWith("WLED");   // controller networks stand out
       const bool current = nets[i].ssid == (netsForOta ? otaSsid : wifiSsid);
       const bool pr = pressedButton == i;
-      pill(r, pr ? WHITE : (current ? rgb(20, 70, 110) : PANEL_C), isWled ? ACCENT : GREY);
+      pill(r, pr ? WHITE : (current ? rgb(20, 70, 110) : PANEL_C), netsForOta ? GREY : ACCENT);
       char line[48];
       snprintf(line, sizeof(line), "%s%s", nets[i].ssid.c_str(), nets[i].open ? "  (open)" : "");
       drawLine(line, CX, r.y + r.h / 2, pr ? BLACK : WHITE, r.w - 24, &FreeSansBold9pt7b);
@@ -1372,6 +1373,7 @@ static void scanNets() {
   nets.clear();
   for (int i = 0; i < n; ++i) {
     if (WiFi.SSID(i).isEmpty()) continue;
+    if (!netsForOta && !WiFi.SSID(i).startsWith(CTRL_NET_PREFIX)) continue;   // updates: every network
     bool dup = false;
     for (auto &e : nets) if (e.ssid == WiFi.SSID(i)) { dup = true; break; }
     if (!dup) nets.push_back({WiFi.SSID(i), WiFi.RSSI(i), WiFi.encryptionType(i) == WIFI_AUTH_OPEN});
@@ -1381,8 +1383,6 @@ static void scanNets() {
   netList.count = nets.size();
   netList.scroll = 0;
   std::sort(nets.begin(), nets.end(), [](const NetInfo &a, const NetInfo &b) {
-    const bool wa = a.ssid.startsWith("WLED"), wb = b.ssid.startsWith("WLED");
-    if (wa != wb) return wa;
     return a.rssi > b.rssi;
   });
   uiDirty = true;
@@ -1397,26 +1397,25 @@ static int keyMode = 0;
 static char keyText[65] = "";
 static char keySsid[33] = "";
 static const char *KEY_MODE_LABEL[3] = {"ABC", "123", "abc"};
-static Rect keyRect(int row, int col) { return {70 + col * 47, 168 + row * 51, 44, 47}; }
-static const Rect KEY_BTNS[4] = {{85, 374, 62, 42}, {152, 374, 92, 42}, {249, 374, 62, 42}, {316, 374, 66, 42}};
+static Rect keyRect(int row, int col) { return {44 + col * 54, 118 + row * 59, 51, 56}; }
+static const Rect KEY_BTNS[4] = {{85, 360, 62, 42}, {152, 360, 92, 42}, {249, 360, 62, 42}, {316, 360, 66, 42}};
 
 static void drawKeys() {
   gfx->fillScreen(BLACK);
-  drawLine("Password for", CX, 62, GREY, 300, &FreeSansBold9pt7b);
-  drawLine(keySsid, CX, 88, ACCENT, 300, &FreeSansBold12pt7b);
-  pill({68, 112, 330, 44}, PANEL_C, GREY);
+  drawLine(keySsid, CX, 50, ACCENT, 256, &FreeSansBold12pt7b);
+  pill({83, 70, 300, 40}, PANEL_C, GREY);
   const char *shown = keyText;
-  while (*shown && textWidth(shown, &FreeSansBold12pt7b) > 300) ++shown;
+  while (*shown && textWidth(shown, &FreeSansBold12pt7b) > 262) ++shown;
   char field[70];
   snprintf(field, sizeof(field), "%s_", shown);
-  drawLine(field, CX, 134, WHITE, 310, &FreeSansBold12pt7b);
+  drawLine(field, CX, 90, WHITE, 284, &FreeSansBold12pt7b);
   for (int r = 0; r < 4; ++r)
     for (int c = 0; c < 7; ++c) {
       const Rect k = keyRect(r, c);
       const bool pr = pressedButton == 100 + r * 7 + c;
       gfx->fillRoundRect(k.x, k.y, k.w, k.h, 8, pr ? WHITE : KEY_C);
       char s[2] = {KEY_ROWS[keyMode][r][c], 0};
-      drawLine(s, k.x + k.w / 2, k.y + k.h / 2, pr ? BLACK : WHITE, 40, &FreeSansBold12pt7b);
+      drawLine(s, k.x + k.w / 2, k.y + k.h / 2, pr ? BLACK : WHITE, 48, &FreeSansBold18pt7b);
     }
   const char *lbl[4] = {KEY_MODE_LABEL[keyMode], "space", "del", "OK"};
   for (int i = 0; i < 4; ++i) {
@@ -1433,8 +1432,7 @@ static void openKeyboard(const String &ssid) {
   strlcpy(keySsid, ssid.c_str(), sizeof(keySsid));
   if (netsForOta) strlcpy(keyText, ssid == otaSsid ? otaPass : "", sizeof(keyText));
   else if (ssid == wifiSsid && wifiPass[0]) strlcpy(keyText, wifiPass, sizeof(keyText));
-  else if (ssid.startsWith("WLED")) strlcpy(keyText, DEFAULT_WLED_PASS, sizeof(keyText));
-  else keyText[0] = 0;
+  else strlcpy(keyText, ssid.startsWith(CTRL_NET_PREFIX) ? CTRL_NET_PASS : "", sizeof(keyText));
   keyMode = 0;
   goScreen(SCR_KEYS);
 }

@@ -37,7 +37,10 @@ runs on the 1.75 and 1.75-G.
 
 1. Turn your SkidFx Controller on.
 2. On the remote, hold the **MENU** side button to open the menu.
-3. Choose your SkidFx Controller's Wi-Fi network and tap **Sync**.
+3. Tap **Wi-Fi** and choose your SkidFx Controller (its name starts with
+   `SkidFx_`). The password controllers are delivered with is filled in: tap
+   **OK**, or type your own if you changed it (recommended). Then tap
+   **Sync presets**.
 4. Your effects appear on the buttons. Tap one to play it.
 
 ## Updating the remote (OTA)
